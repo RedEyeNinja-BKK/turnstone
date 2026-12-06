@@ -7,16 +7,15 @@ taking the root filesystem to 85% and blocking work.
 
 ## 1. The rule
 
-Every build goes through the wrapper in this repository:
+Every build goes through the existing guarded direct-build controller on
+Docker-VM. Legacy local campaigns are retired and fail closed:
 
 ```bash
-sy-build campaign "<reason>" -- cargo build --release
-sy-build campaign "<reason>" -- cargo test --workspace
+/srv/ci/agent-stack-private-development/ci/tools/direct_build_controller.py ...
 ```
 
-Build output goes to the dedicated build filesystem, one target directory per
-worktree: `/mnt/turnstone-build-ssd/targets/<worktree>-<hash>`. Nothing is built
-onto `/var/lib/turnstone/`, and nothing falls back to the root filesystem.
+`s status` remains for historical visibility. Nothing is built onto
+`/var/lib/turnstone/`, and nothing falls back to the old SSD or root filesystem.
 
 | Item | Path |
 |---|---|
@@ -29,7 +28,7 @@ onto `/var/lib/turnstone/`, and nothing falls back to the root filesystem.
 | daily summary (read-only) | `tools/storage/storage-daily.sh` |
 | alerting (transition-based) | `tools/storage/storage-alert.sh` |
 | 15-minute sampler (read-only) | `tools/storage/storage-sample.sh` |
-| tests | `tools/storage/tests/run-storage-tests.sh`, `tools/storage/tests/run-detection-tests.sh` |
+| tests | `tools/storage/tests/run-storage-tests.sh`, `tools/storage/tests/run-detection-tests.sh`, `tools/storage/tests/run-centralized-seam-tests.sh` |
 
 Not `cargo build`. Not `CARGO_TARGET_DIR=/var/tmp/something cargo build`.
 

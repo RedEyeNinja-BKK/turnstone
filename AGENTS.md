@@ -5,33 +5,38 @@ this host. Normative, not advisory.
 
 ## Builds
 
-- Build and test **only** through the canonical wrapper:
-  ```bash
-  sy-build campaign "<short reason>" -- cargo build --release
-  sy-build campaign "<short reason>" -- cargo test --workspace
-  ```
-  Source: `tools/storage/sy-build`. Installed as `/var/lib/turnstone/bin/sy-build`
-  (on `PATH` for the service account via `~/.profile`).
-- Builds land on the dedicated build filesystem, never on the root filesystem
-  that holds the OS, the services and the credentials store. The wrapper derives
-  one target directory per worktree:
-  `/mnt/turnstone-build-ssd/targets/<worktree>-<hash>`.
-- The build filesystem is proven before every campaign by
-  `/var/lib/turnstone/build-disk/build-env.sh --check`, which asserts the
-  filesystem UUID. There is no root-local fallback: a missing or replaced disk
-  stops the build.
+- Heavy local Cargo builds are retired. Use the existing guarded Docker-VM
+  direct-build controller with an owner-authorized run:
+  `/srv/ci/agent-stack-private-development/ci/tools/direct_build_controller.py`.
+  Do not create a new local build environment or a new orchestration layer.
+- The installed `/var/lib/turnstone/bin/sy-build` now refuses `campaign`
+  invocations with exit 64. `/var/lib/turnstone/build-disk/build-env.sh` refuses
+  `--`, `--env`, and `-- CMD` with exit 64. These failures are intentional and
+  name the supported centralized path.
+- `sy-build status` and `build-env.sh --check` are read-only visibility tools.
+  They must not be treated as authorization to start a heavy local campaign.
 - **Never** set `CARGO_TARGET_DIR` to an ad-hoc path. A per-session directory
   under `/var/tmp` is the mechanism that produced 43 GiB of duplicate debug
-  output in five days. `SY_BUILD_TARGET` is the wrapper's own override and is
-  for tests only.
-- One campaign at a time. If the wrapper exits `3`, another campaign holds the
-  lock — wait, do not work around it.
-- If the wrapper exits `4`, the build filesystem is unusable or there is not
-  enough free space. Do not start a build "anyway"; run `storage-monitor.sh` and
-  report.
-- Do not run `cargo` directly. It bypasses the lock, the budget check and the
-  cleanup, and the monitor will flag the resulting tree as an unexpected build
+  output in five days. Local test overrides are not a production build path.
+- Do not run `cargo` directly for heavy engineering work. It bypasses the shared
+  admission and resource controls and will be flagged as an unexpected build
   root.
+
+## Cross-workstream coordination
+
+- Turnstone may communicate with other existing Turnstone workstreams to
+  coordinate shared infrastructure, operational dependencies, resource
+  contention, policy changes and safe transitions. Use existing supported
+  coordination mechanisms only.
+- Coordination permits authorized operational metadata reads, narrowly scoped
+  infrastructure notifications, updated runbooks and invocation paths,
+  acknowledgement requests, negotiation of safe transition points, and shared
+  resource coordination. It does not permit reading unrelated private
+  conversation content, controlling another workstream's pending actions or
+  objective, interrupting live probes, or expanding security, credential,
+  deployment or spending authority.
+- Record sent, delivered, acknowledged and adopted as distinct states. Never
+  claim acknowledgement or adoption without evidence from the other workstream.
 
 ## Temporary files
 

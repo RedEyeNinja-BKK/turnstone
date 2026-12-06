@@ -313,8 +313,21 @@ acquire_lock() {
   LOCK_OWNED=1
 }
 
+# --- centralized seam -------------------------------------------------------
+# Heavy local campaigns and the old build filesystem are retired. The guarded
+# direct-build controller on Docker-VM is the existing path for these builds.
+# This wrapper keeps status/clean for legacy operational visibility only.
+CENTRALIZED_CONTROLLER=${TURNSTONE_DIRECT_BUILD_CONTROLLER:-/srv/ci/agent-stack-private-development/ci/tools/direct_build_controller.py}
+centralized_refusal() {
+  log "heavy local builds are retired; use $CENTRALIZED_CONTROLLER with an owner-authorized run"
+  log "no old-SSD fallback, no silent root fallback and no unguarded local execution"
+  exit 64
+}
+
 # --- commands --------------------------------------------------------------
 cmd_campaign() {
+  centralized_refusal
+
   local reason=${1:-unnamed}; shift
   [ "${1:-}" = "--" ] && shift
   [ $# -gt 0 ] || die "campaign needs a command after --" 2
@@ -380,8 +393,9 @@ cmd_status() {
   free=$(free_gib); pct=$(used_pct); cur=$(target_mib)
   pgrep -x cargo >/dev/null 2>&1 && running="yes (cargo)"
   pgrep -x rustc >/dev/null 2>&1 && running="yes (rustc)"
-  echo "sy-build status"
-  echo "  target dir      : $TARGET_DIR"
+  echo "sy-build status (legacy local campaigns retired)"
+  echo "  centralized seam: $CENTRALIZED_CONTROLLER"
+  echo "  target dir      : $TARGET_DIR (visibility only)"
   echo "  target size     : ${cur} MiB"
   echo "  filesystem used : ${pct}%"
   echo "  free            : ${free} GiB (floor ${MIN_FREE_GIB} GiB)"
@@ -396,7 +410,7 @@ cmd_status() {
     echo "  VERDICT         : would REFUSE a new campaign (insufficient space)"
     return 4
   fi
-  echo "  VERDICT         : a new campaign may start"
+  echo "  VERDICT         : local campaigns retired; use the centralized seam"
   return 0
 }
 

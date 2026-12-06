@@ -81,8 +81,21 @@ case "$out" in *retained_release*) bad "an unprotected release dir is a bypass (
                 *) bad "an unprotected release dir is a bypass (control)" "absent" "in_tree_target" ;; esac
 
 echo "== detection: cargo with a non-canonical target =="
-mkdir -p "$WORK/bin"; cp /bin/sleep "$WORK/bin/cargo" 2>/dev/null || cp "$(command -v sleep)" "$WORK/bin/cargo"
-chmod 0755 "$WORK/bin/cargo"
+mkdir -p "$WORK/bin"
+if ! command -v cc >/dev/null 2>&1; then
+  echo "RESULT: INCONCLUSIVE — a C compiler is required for the process-metadata fixtures"
+  exit 3
+fi
+cat > "$WORK/cargo-fixture.c" <<'MOCK'
+#include <stdlib.h>
+#include <unistd.h>
+int main(int argc, char **argv) {
+  unsigned seconds = (argc > 1) ? (unsigned)atoi(argv[1]) : 1;
+  sleep(seconds);
+  return 0;
+}
+MOCK
+cc "$WORK/cargo-fixture.c" -o "$WORK/bin/cargo"
 CARGO_TARGET_DIR="$WORK/elsewhere" "$WORK/bin/cargo" 15 &
 BYPASS=$!
 sleep 1

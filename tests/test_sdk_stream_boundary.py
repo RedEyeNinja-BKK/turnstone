@@ -164,6 +164,24 @@ def _anthropic_client(requests: list) -> anthropic.Anthropic:
     )
 
 
+def _anthropic_transport_error(exc: BaseException) -> BaseException:
+    """The transport error an Anthropic SDK stream death carries.
+
+    Newer Anthropic v1 SDKs wrap a body-read death in ``APIConnectionError``
+    and keep the transport error as its ``__cause__``; older releases let
+    the transport error escape raw. Both shapes reach the production seam,
+    so the assertion walks the cause chain to the transport error itself.
+    """
+    current: BaseException | None = exc
+    for _ in range(4):
+        if current is None:
+            break
+        if isinstance(current, _ANTHROPIC_TRANSPORT_ERROR):
+            return current
+        current = current.__cause__
+    raise AssertionError(f"no transport error in the chain of {exc!r}")
+
+
 def _openai_transport_error(exc: BaseException) -> BaseException:
     """The transport error an OpenAI SDK stream death carries.
 
@@ -270,10 +288,13 @@ def test_anthropic_midbody_death_is_unwrapped_readerror_and_no_rerequest():
                 delta = getattr(event, "delta", None)
                 if getattr(delta, "type", "") == "text_delta":
                     texts.append(delta.text)
-    # Anthropic does NOT wrap a body-read death: the transport error
-    # escapes raw, so the production seam sees it directly.
-    assert type(excinfo.value).__name__ == "ReadError"
-    assert isinstance(excinfo.value, _ANTHROPIC_TRANSPORT_ERROR)
+    # Anthropic v1 historically let a body-read death escape as the raw
+    # transport error. Newer v1 SDKs wrap it in APIConnectionError while
+    # keeping the transport error as the cause; the production seam walks
+    # that cause chain, so this boundary test must do the same.
+    transport_exc = _anthropic_transport_error(excinfo.value)
+    assert type(transport_exc).__name__ == "ReadError"
+    assert isinstance(transport_exc, _ANTHROPIC_TRANSPORT_ERROR)
     assert texts == ["hello"]
     assert len(requests) == 1
 

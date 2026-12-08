@@ -75,18 +75,25 @@ mkgit() {  # mkgit <dir> -> prints the created revision
   git -C "$1" rev-parse HEAD
 }
 
-run_resolver() {  # run_resolver <checkout> <pinned-rev> -> resolver output
+# The resolver verifies BOTH the checkout revision and the controller's own
+# digest. Fixtures therefore pass the digest of the content they wrote; a
+# fixture that pins only the revision is testing the weaker check.
+digest_of() { sha256sum "$1" | cut -d' ' -f1; }
+run_resolver() {  # run_resolver <checkout> <pinned-rev> [pinned-sha]
   TURNSTONE_CONTROLLER_CHECKOUT="$1" TURNSTONE_CONTROLLER_REVISION="$2" \
+    TURNSTONE_CONTROLLER_SHA256="${3:-$(digest_of "$1/ci/tools/direct_build_controller.py" 2>/dev/null)}" \
     bash -c "source '$WORK/resolver.sh'; resolve_centralized_controller" 2>&1
 }
 refusal_for() {
   TURNSTONE_CONTROLLER_CHECKOUT="$1" TURNSTONE_CONTROLLER_REVISION="$2" \
+    TURNSTONE_CONTROLLER_SHA256="${3:-$(digest_of "$1/ci/tools/direct_build_controller.py" 2>/dev/null)}" \
     bash -c "source '$WORK/resolver.sh'; centralized_refusal" 2>&1
 }
 # Refusal must EXIT, not merely say something. A verb that prints the right
 # sentence and returns would let a caller continue into the local campaign body.
 refusal_rc_for() {
   TURNSTONE_CONTROLLER_CHECKOUT="$1" TURNSTONE_CONTROLLER_REVISION="$2" \
+    TURNSTONE_CONTROLLER_SHA256="${3:-$(digest_of "$1/ci/tools/direct_build_controller.py" 2>/dev/null)}" \
     bash -c "source '$WORK/resolver.sh'; centralized_refusal; echo CONTINUED" 2>/dev/null
 }
 # A revision that cannot exist, used as the "wrong revision" pin.
@@ -126,8 +133,8 @@ case "$out" in
   *) bad "wrong-revision checkout was offered as a route: $out" ;;
 esac
 out=$(refusal_for "$OK_C" "$PINNED" || true)
-if printf '%s' "$out" | grep -q 'not the accepted revision'; then
-  ok "refusal states the checkout is not the accepted revision"
+if printf '%s' "$out" | grep -q 'not the accepted bytes'; then
+  ok "refusal states the checkout is not the accepted bytes"
 else
   bad "refusal does not state the revision mismatch"
 fi
@@ -161,6 +168,33 @@ case "$res" in
   *) ok "an unversioned controller stops the verb" ;;
 esac
 
+# 4b. A working-tree edit must be refused even though HEAD is unchanged. This is
+#     the case a revision-only pin misses, and it is reachable in practice: the
+#     adapter appends every attempt to ci/usage/direct_attempts.jsonl, so the
+#     operational checkout is expected to be dirty.
+TAMPER_C="$WORK/tamper-checkout"
+TAMPER_REV=$(mkgit "$TAMPER_C")
+GOOD_SHA=$(digest_of "$TAMPER_C/ci/tools/direct_build_controller.py")
+printf '# an uncommitted edit that HEAD does not describe\n' \
+  >> "$TAMPER_C/ci/tools/direct_build_controller.py"
+out=$(run_resolver "$TAMPER_C" "$TAMPER_REV" "$GOOD_SHA")
+case "$out" in
+  UNVERIFIED:*) ok "a tampered controller fails the content check at an unchanged revision" ;;
+  *) bad "a tampered controller was offered as a route: $out" ;;
+esac
+res=$(refusal_rc_for "$TAMPER_C" "$TAMPER_REV" "$GOOD_SHA")
+case "$res" in
+  *CONTINUED*) bad "a tampered controller does not stop the verb" ;;
+  *) ok "a tampered controller stops the verb" ;;
+esac
+# The same checkout, pinned to the bytes actually present, is accepted: the
+# content check must be a byte comparison, not a blanket refusal of dirty trees.
+out=$(run_resolver "$TAMPER_C" "$TAMPER_REV")
+case "$out" in
+  "$TAMPER_C/ci/tools/direct_build_controller.py") ok "a controller matching its pinned digest is selected even with unrelated uncommitted changes" ;;
+  *) bad "a content-matching controller was refused: $out" ;;
+esac
+
 # 5. The resolver must not enumerate other checkouts at all. The decoy carries
 #    the marker AND sits at the pinned revision, so a resolver that searched
 #    would select it: this can only pass if the resolver does not look there.
@@ -169,14 +203,21 @@ DECOY_REV=$(mkgit "$DECOY_ROOT/agent-stack")
 out=$(TURNSTONE_CONTROLLER_ROOTS="$DECOY_ROOT" run_resolver "$ABSENT" "$DECOY_REV")
 if [ -z "$out" ]; then ok "a decoy checkout elsewhere on disk is never selected"; else bad "the resolver still searches for controllers: $out"; fi
 
-# 6. The documented pin must be a full 40-hex commit id, not a tag or prefix,
-#    because a short id does not identify the bytes an operator accepted.
+# 6. Both documented pins must be full-length ids. A short prefix does not
+#    identify the bytes an operator accepted.
+HEX40='[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'
+HEX64='[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]'
 pinned_in_src=$(sed -n 's/^CONTROLLER_REVISION=\${TURNSTONE_CONTROLLER_REVISION:-\([0-9a-f]*\)}$/\1/p' "$TOOLS/sy-build")
 case "$pinned_in_src" in
-  [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
-    ok "the accepted controller revision is pinned as a full commit id" ;;
+  $HEX40) ok "the accepted controller revision is pinned as a full commit id" ;;
   *) bad "the accepted controller revision is not a full commit id: '$pinned_in_src'" ;;
 esac
+pinned_sha=$(sed -n 's/^CONTROLLER_SHA256=\${TURNSTONE_CONTROLLER_SHA256:-\([0-9a-f]*\)}$/\1/p' "$TOOLS/sy-build")
+case "$pinned_sha" in
+  $HEX64) ok "the accepted controller digest is pinned as a full sha256" ;;
+  *) bad "the accepted controller digest is not a full sha256: '$pinned_sha'" ;;
+esac
+
 
 echo "== R7: no old-SSD default in the build path =="
 if grep -q '^BUILD_MNT=\${TURNSTONE_BUILD_MNT:-/mnt/turnstone-build-ssd}' "$TOOLS/sy-build"; then

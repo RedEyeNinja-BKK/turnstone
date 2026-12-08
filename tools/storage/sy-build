@@ -231,21 +231,35 @@ acquire_lock() {
 # only ever prove that some bytes contain a string. Admitted tooling has to be
 # the bytes an operator accepted, at the place the operator put them.
 #
-# Identity is therefore checked by git revision of the checkout that contains
-# the controller, and a mismatch is a refusal, not a fallback.
+# Identity is checked two ways, because a revision alone does not describe the
+# bytes that will run:
+#   * the checkout's HEAD must be the accepted revision, and
+#   * the controller FILE must hash to the accepted digest.
+# The second check is not redundant. The adapter appends every attempt to
+# ci/usage/direct_attempts.jsonl, so the checkout is expected to carry
+# uncommitted changes and a working-tree edit to the controller would otherwise
+# pass a HEAD-only pin. Measured: an identical controller with one appended
+# comment kept HEAD unchanged and was accepted.
 CONTROLLER_CHECKOUT=${TURNSTONE_CONTROLLER_CHECKOUT:-/var/lib/turnstone/ci/controller-agent-stack}
 CONTROLLER_PATH="$CONTROLLER_CHECKOUT/ci/tools/direct_build_controller.py"
-# The accepted revision of the operational checkout. Moving this pin is the
+# The accepted revision of the operational checkout. Moving either pin is the
 # deliberate act that admits a new controller.
 CONTROLLER_REVISION=${TURNSTONE_CONTROLLER_REVISION:-e5cee187cb481df5c7d200410310d0df0a5e2803}
+# sha256 of ci/tools/direct_build_controller.py at that revision.
+CONTROLLER_SHA256=${TURNSTONE_CONTROLLER_SHA256:-32846da49cfeb1ec898d31f1642bf41b3e0e0ef1bbc5bbca02b7af4e6523465a}
 resolve_centralized_controller() {
   [ -f "$CONTROLLER_PATH" ] || return 0
-  local head
+  local head got
   head=$(git -C "$CONTROLLER_CHECKOUT" rev-parse HEAD 2>/dev/null) || {
     printf 'UNVERIFIED:%s\n' "$CONTROLLER_PATH"
     return 0
   }
   if [ "$head" != "$CONTROLLER_REVISION" ]; then
+    printf 'UNVERIFIED:%s\n' "$CONTROLLER_PATH"
+    return 0
+  fi
+  got=$(sha256sum "$CONTROLLER_PATH" 2>/dev/null | cut -d' ' -f1)
+  if [ "$got" != "$CONTROLLER_SHA256" ]; then
     printf 'UNVERIFIED:%s\n' "$CONTROLLER_PATH"
     return 0
   fi
@@ -256,9 +270,10 @@ centralized_refusal() {
   case "$CENTRALIZED_CONTROLLER" in
     UNVERIFIED:*)
       log "heavy local builds are retired; a controller exists at the operational location"
-      log "(${CENTRALIZED_CONTROLLER#UNVERIFIED:}) but it is not the accepted revision"
-      log "expected $CONTROLLER_REVISION in $CONTROLLER_CHECKOUT"
-      log "return that checkout to the accepted revision, or move the pin deliberately"
+      log "(${CENTRALIZED_CONTROLLER#UNVERIFIED:}) but it is not the accepted bytes"
+      log "expected revision $CONTROLLER_REVISION and controller sha256 $CONTROLLER_SHA256"
+      log "in $CONTROLLER_CHECKOUT"
+      log "return that checkout to the accepted revision, or move the pins deliberately"
       ;;
     "")
       log "heavy local builds are retired; no controller is installed at the operational location"

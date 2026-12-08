@@ -155,33 +155,34 @@ case "$derived" in
 esac
 rm -rf -- "$nosd"
 
-# The real hazard is cleanup_dev, not the reported path. With an empty
-# TARGET_DIR, "$TARGET_DIR/debug" is `/debug`; a guard that only checks whether
-# that directory exists would leave the delete armed for the day it appears.
-# Exercise the function itself and require an explicit refusal.
-python3 - "$TOOLS/sy-build" "$WORK" <<'PYX'
-import pathlib, sys
-src = pathlib.Path(sys.argv[1]).read_text()
-start = src.index("cleanup_dev()")
-end = src.index("\ncmd_campaign()")
-body = "log(){ printf '%s\\n' \"$*\"; }\nLOCK_OWNED=1\n" + src[start:end]
-pathlib.Path(sys.argv[2], "cleanup.sh").write_text(body)
-PYX
-for td in "" "relative/path"; do
-  out=$(TARGET_DIR="$td" bash -c "source '$WORK/cleanup.sh'; cleanup_dev test" 2>&1)
-  if printf '%s' "$out" | grep -q 'cleanup REFUSED'; then
-    ok "cleanup refuses an unsafe target dir (${td:-<empty>})"
-  else
-    bad "cleanup did not refuse target dir '${td}': $out"
-  fi
-done
-out=$(TARGET_DIR="$WORK/abs-target" bash -c \
-  "source '$WORK/cleanup.sh'; cleanup_dev test" 2>&1)
-if printf '%s' "$out" | grep -q 'cleanup REFUSED'; then
-  bad "cleanup refused a safe absolute target dir"
+# Automatic deletion is retired, so the property to hold is its absence: no
+# delete primitive may survive any call site. A guard on the target's shape
+# would still be a destructive mechanism pointed at a path this wrapper no
+# longer controls, which is why the fix is removal rather than a stricter test.
+if grep -qE 'rm -rf|cleanup_dev' "$TOOLS/sy-build"; then
+  bad "a delete primitive survives in the retired wrapper"
 else
-  ok "cleanup proceeds for a safe absolute target dir"
+  ok "no delete primitive survives in the retired wrapper"
 fi
+
+# `clean` must preserve a pre-existing dev profile and say so, not remove it.
+preserve="$WORK/preserve"
+mkdir -p "$preserve/target/debug"
+SY_BUILD_TARGET="$preserve/target" SY_BUILD_LOCK="$preserve/l" \
+  SY_BUILD_STATE="$preserve/s" SY_BUILD_LOG="$preserve/log" \
+  SY_BUILD_MIN_FREE_GIB=0 "$TOOLS/sy-build" clean > "$preserve/out" 2>&1
+check_rc "clean reports a pre-existing tree instead of deleting it" "$?" 3
+if [ -d "$preserve/target/debug" ]; then ok "clean preserved the existing dev profile"; else bad "clean deleted the existing dev profile"; fi
+if grep -q 'not removing it' "$preserve/out"; then ok "clean states it is not removing the tree"; else bad "clean does not state it is not removing the tree"; fi
+rm -rf -- "$preserve"
+
+# With no pre-existing tree the verb succeeds and deletes nothing.
+empty="$WORK/empty-clean"
+mkdir -p "$empty"
+SY_BUILD_TARGET="$empty/target" SY_BUILD_LOCK="$empty/l" \
+  SY_BUILD_STATE="$empty/s" SY_BUILD_LOG="$empty/log" \
+  SY_BUILD_MIN_FREE_GIB=0 "$TOOLS/sy-build" clean > "$empty/out" 2>&1
+check_rc "clean succeeds when there is nothing to report" "$?" 0
 
 echo "== build-env execution refusal (installed artifact) =="
 BUILD_ENV=${TURNSTONE_BUILD_ENV_INSTALLED:-/var/lib/turnstone/build-disk/build-env.sh}

@@ -52,9 +52,8 @@ BUILD_ENV=${TURNSTONE_BUILD_ENV:-/var/lib/turnstone/build-disk/build-env.sh}
 if [ -z "${SY_BUILD_TARGET+x}" ]; then
   if [ -z "$BUILD_MNT" ]; then
     # An unset build mount must not derive a target directory at all. With an
-    # empty prefix the path would be /targets/... — a root path — and
-    # cleanup_dev's `rm -rf "$TARGET_DIR/debug"` would act under it. R7 removes
-    # the old-SSD default; it must not replace it with an unbounded root path.
+    # empty prefix the path would be /targets/... — a root path. R7 removes the
+    # old-SSD default; it must not replace it with an unbounded root path.
     TARGET_DIR=""
   else
     _pwd_real=$(pwd -P)
@@ -143,118 +142,7 @@ write_state() {
 clear_state() { rm -f "$STATE_FILE"; }
 
 # --- quiescence ------------------------------------------------------------
-# Deleting a tree that a still-running child is writing to would truncate its
-# output and present as a source failure. Before any removal we must be able to
-# show that no descendant of this wrapper, and no builder working under the
-# target directory, is still alive. If we cannot show that, we do not delete.
-#
-# Returns 0 when quiescent, 1 when work is still in flight.
-processes_in_my_group() {
-  local pgid=$1 p stat
-  for p in /proc/[0-9]*; do
-    [ -r "$p/stat" ] || continue
-    stat=$(cat "$p/stat" 2>/dev/null) || continue
-    # field 5 is pgrp; comm may contain spaces so strip through the last ')'
-    set -- ${stat##*) }
-    [ "${3:-}" = "$pgid" ] && echo "${p#/proc/}"
-  done
-}
 
-# Any process with an OPEN FILE inside the tree is the authoritative signal:
-# it is the condition that makes deletion destructive. It catches detached
-# grandchildren that changed process group or session, which a pgid scan misses.
-holders_in_target() {
-  local p fd target
-  target=$(readlink -f "$TARGET_DIR" 2>/dev/null || printf '%s' "$TARGET_DIR")
-  for p in /proc/[0-9]*; do
-    for fd in "$p"/fd/*; do
-      [ -e "$fd" ] || continue
-      local l
-      l=$(readlink "$fd" 2>/dev/null) || continue
-      case "$l" in
-        "$target"|"$target"/*) echo "${p#/proc/}"; break ;;
-      esac
-    done
-  done
-}
-
-builders_under_target() {
-  local p c
-  for p in /proc/[0-9]*; do
-    c=$(readlink "$p/cwd" 2>/dev/null) || continue
-    case "$c" in
-      "$TARGET_DIR"|"$TARGET_DIR"/*) echo "${p#/proc/}"; continue ;;
-    esac
-  done
-  # cargo/rustc anywhere is also disqualifying: it may be writing here even if
-  # its cwd is the source tree.
-  pgrep -x cargo 2>/dev/null
-  pgrep -x rustc 2>/dev/null
-}
-
-wait_for_quiescence() {
-  local deadline=$(( SECONDS + QUIESCE_TIMEOUT ))
-  local childpgid busy
-  # Check the CHILD's process group, never our own. This wrapper is not a
-  # session leader: its own group is the parent agent shell's group, so
-  # scanning it would find unrelated long-lived processes and refuse cleanup
-  # forever. The child group is created by `set -m` and contains exactly the
-  # build and its descendants.
-  childpgid=${CHILD_PID:-0}
-  while [ "$SECONDS" -lt "$deadline" ]; do
-    busy=""
-    if [ "$childpgid" -gt 1 ] 2>/dev/null; then
-      busy=$(processes_in_my_group "$childpgid" | head -3)
-    fi
-    if [ -z "$busy" ]; then
-      # open handles are checked first: they are decisive, and they survive
-      # setsid / process-group changes.
-      busy=$(holders_in_target | head -3)
-    fi
-    if [ -z "$busy" ]; then
-      busy=$(builders_under_target | head -3)
-    fi
-    if [ -z "$busy" ]; then
-      return 0
-    fi
-    sleep 1
-  done
-  log "NOT QUIESCENT after ${QUIESCE_TIMEOUT}s; still alive: $(echo $busy | tr '\n' ' ')"
-  return 1
-}
-
-# --- cleanup ---------------------------------------------------------------
-# Only ever removes $TARGET_DIR/debug. Never source, never .git, never release.
-cleanup_dev() {
-  local why=${1:-exit}
-  # Refuse on an empty or non-absolute target dir before building a path from
-  # it. `"$TARGET_DIR/debug"` with an empty TARGET_DIR is `/debug` — a root
-  # path — so an absent `/debug` would be the only thing standing between this
-  # function and a root-level delete. The guard has to be the value, not the
-  # directory's existence.
-  case "$TARGET_DIR" in
-    /*) ;;
-    *)
-      log "cleanup REFUSED ($why): target directory is unset or not absolute (${TARGET_DIR:-<empty>})"
-      return 0 ;;
-  esac
-  [ -d "$TARGET_DIR/debug" ] || return 0
-  # Gate on OWNERSHIP, not on a lock probe. A fresh probe on another fd reports
-  # "held" when the holder is us, which made cleanup skip itself.
-  if [ "$LOCK_OWNED" -ne 1 ]; then
-    log "cleanup skipped ($why): this process does not own the build lock"
-    return 0
-  fi
-  # Fail closed: if work is still in flight we leave the tree alone and say so.
-  if ! wait_for_quiescence; then
-    log "cleanup REFUSED ($why): descendants still running; leaving $TARGET_DIR/debug intact"
-    log "  reclaim later with: sy-build clean (after 'sy-build status' shows no build)"
-    return 0
-  fi
-  local mib; mib=$(du -xs --block-size=1M "$TARGET_DIR/debug" 2>/dev/null | cut -f1 || echo 0)
-  rm -rf -- "$TARGET_DIR/debug"
-  log "cleanup ($why): removed $TARGET_DIR/debug (${mib} MiB)"
-}
 
 on_signal() {
   local sig=$1
@@ -268,14 +156,12 @@ on_signal() {
     # stop too. Falls back to the direct child if the group is gone.
     kill -TERM "-$CHILD_PID" 2>/dev/null || kill -TERM "$CHILD_PID" 2>/dev/null || true
   fi
-  cleanup_dev "signal SIG$sig" || true
   clear_state || true
   trap - EXIT
   exit 130
 }
 on_exit() {
   local rc=$?
-  cleanup_dev "exit rc=$rc" || true
   clear_state || true
   return "$rc"
 }
@@ -459,10 +345,17 @@ cmd_campaign() {
 }
 
 cmd_clean() {
+  # This verb existed to delete a dev profile the wrapper created. With local
+  # campaigns retired there is no such profile, and keeping a deletion verb for
+  # an obsolete execution path is a destructive capability with no legitimate
+  # caller. It reports instead of deleting.
   reconcile_orphan
-  acquire_lock
-  log "explicit cleanup requested"
-  cleanup_dev "explicit"
+  log "cleanup is retired: local campaigns are retired, so this wrapper creates no dev profile"
+  if [ -n "${TARGET_DIR:-}" ] && [ -d "$TARGET_DIR/debug" ]; then
+    log "found a pre-existing $TARGET_DIR/debug; not removing it"
+    log "remove it yourself after confirming that path is the one you mean"
+    return 3
+  fi
   return 0
 }
 

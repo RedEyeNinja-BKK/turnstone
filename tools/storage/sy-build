@@ -231,16 +231,29 @@ acquire_lock() {
 # only ever prove that some bytes contain a string. Admitted tooling has to be
 # the bytes an operator accepted, at the place the operator put them.
 #
-# Identity is checked two ways, because a revision alone does not describe the
-# bytes that will run:
-#   * the checkout's HEAD must be the accepted revision, and
-#   * the controller FILE must hash to the accepted digest.
-# The second check is not redundant. The adapter appends every attempt to
+# Identity is checked three ways, because a revision alone describes neither the
+# bytes that run nor the code they import:
+#   * the checkout's HEAD must be the accepted revision,
+#   * the controller FILE must hash to the accepted digest, and
+#   * no executable input outside the accounting ledger may differ from HEAD.
+# The digest check is not redundant. The adapter appends every attempt to
 # ci/usage/direct_attempts.jsonl, so the checkout is expected to carry
 # uncommitted changes and a working-tree edit to the controller would otherwise
 # pass a HEAD-only pin. Measured: an identical controller with one appended
 # comment kept HEAD unchanged and was accepted.
+#
+# The third check is not redundant either. The digest describes ONE file, while
+# the controller imports ci.submit, ci.tools.ci_dispatch_allowlist and
+# ci.tools.compose_inspect, and it reads the reviewed recipe and job template
+# from the same checkout. A dirty recipe or compose template would be executed
+# or deployed without ever appearing in the pinned digest.
+#
+# This is deliberately git rather than a second digest pin: HEAD already binds
+# every tracked file, so "nothing executable differs from HEAD" needs no new
+# manifest to drift. Exactly one path is exempted, because the adapter writes it
+# as a side effect of the very runs this guard admits.
 CONTROLLER_CHECKOUT=${TURNSTONE_CONTROLLER_CHECKOUT:-/var/lib/turnstone/ci/controller-agent-stack}
+CONTROLLER_MUTABLE_PATH=${TURNSTONE_CONTROLLER_MUTABLE_PATH:-ci/usage}
 CONTROLLER_PATH="$CONTROLLER_CHECKOUT/ci/tools/direct_build_controller.py"
 # The accepted revision of the operational checkout. Moving either pin is the
 # deliberate act that admits a new controller.
@@ -263,6 +276,21 @@ resolve_centralized_controller() {
     printf 'UNVERIFIED:%s\n' "$CONTROLLER_PATH"
     return 0
   fi
+  # Executable inputs beyond the pinned file. --untracked-files=normal so a
+  # stray module dropped into the tree is a difference, not an invisible one.
+  # The exempted path is the accounting ledger the adapter appends to; it is
+  # data, never code, and the submission reads it after execution begins.
+  local drift
+  drift=$(git -C "$CONTROLLER_CHECKOUT" status --porcelain \
+              --untracked-files=normal -- . ":(exclude)$CONTROLLER_MUTABLE_PATH" 2>/dev/null) || {
+    printf 'UNVERIFIED:%s\n' "$CONTROLLER_PATH"
+    return 0
+  }
+  if [ -n "$drift" ]; then
+    printf 'DRIFT:%s\n' "$CONTROLLER_PATH"
+    printf '%s\n' "$drift" >&2
+    return 0
+  fi
   printf '%s\n' "$CONTROLLER_PATH"
 }
 CENTRALIZED_CONTROLLER=$(resolve_centralized_controller)
@@ -274,6 +302,11 @@ centralized_refusal() {
       log "expected revision $CONTROLLER_REVISION and controller sha256 $CONTROLLER_SHA256"
       log "in $CONTROLLER_CHECKOUT"
       log "return that checkout to the accepted revision, or move the pins deliberately"
+      ;;
+    DRIFT:*)
+      log "heavy local builds are retired; the controller checkout is not the accepted tree"
+      log "(${CENTRALIZED_CONTROLLER#DRIFT:}) has executable changes outside $CONTROLLER_MUTABLE_PATH"
+      log "the changed paths are listed above; commit them, revert them, or move the revision deliberately"
       ;;
     "")
       log "heavy local builds are retired; no controller is installed at the operational location"

@@ -50,6 +50,18 @@ jobs:
           TMPDIR: ${{ runner.temp }}
         run: tools/storage/tests/run-detection-tests.sh
 
+      # The portable half of the centralized-seam contract: the resolver, its
+      # refusal and the controller pins. Every fixture builds its own git
+      # repository under the runner temp dir, so this says the same thing here
+      # as it does on the host. The deployed-artifact and operational-checkout
+      # assertions are deliberately excluded - a runner has neither, and a
+      # skipped assertion must never be counted as a passing one.
+      - name: Centralized seam contract (portable assertions)
+        env:
+          TMPDIR: ${{ runner.temp }}
+          TURNSTONE_SEAM_PORTABLE: "1"
+        run: tools/storage/tests/run-centralized-seam-tests.sh
+
       # Isolation is REQUIRED here. Without user namespaces the pruner's
       # "no cargo/rustc/pytest anywhere" gate refuses every deletion case, so
       # the assertions would pass without proving anything. The suite exits 3

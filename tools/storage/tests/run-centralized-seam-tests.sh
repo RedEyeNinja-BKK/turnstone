@@ -1,14 +1,32 @@
 #!/usr/bin/env bash
 # Verify that legacy local heavy-build defaults fail closed and point at the
 # existing guarded centralized controller. No Rust toolchain and no real build.
+#
+# Two classes of assertion live here and they must not be conflated:
+#
+#   * PORTABLE contract assertions build their own fixture repositories under a
+#     temporary directory. They describe the resolver, the refusal and the pins,
+#     and they mean the same thing on any host, so they run in CI.
+#   * HOST assertions read the deployed artifacts on this machine: the installed
+#     build-env.sh, the installed wrapper and the operational checkout. They are
+#     deployment acceptance and are meaningless on a runner that has neither.
+#
+# A skipped assertion is counted as SKIP, never as PASS. Under
+# TURNSTONE_SEAM_PORTABLE=1 the host block is skipped; with
+# TURNSTONE_SEAM_REQUIRE_HOST=1 a skip makes the run fail, so deployment
+# acceptance cannot be satisfied by the portable subset alone.
 set -uo pipefail
 
 HERE=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
 TOOLS=$(cd "$HERE/.." && pwd)
 PASS=0
 FAIL=0
+SKIP=0
 ok()   { PASS=$((PASS+1)); printf '  PASS  %s\n' "$1"; }
 bad()  { FAIL=$((FAIL+1)); printf '  FAIL  %s\n' "$1"; }
+skip() { SKIP=$((SKIP+1)); printf '  SKIP  %s\n' "$1"; }
+PORTABLE=${TURNSTONE_SEAM_PORTABLE:-0}
+REQUIRE_HOST=${TURNSTONE_SEAM_REQUIRE_HOST:-0}
 check_rc() { local name=$1 got=$2 want=$3; [ "$got" = "$want" ] && ok "$name" || bad "$name (got $rc, want $want)"; }
 
 WORK=$(mktemp -d "${TMPDIR:-/var/tmp}/centralized-seam-XXXXXX")
@@ -378,7 +396,9 @@ check_rc "clean succeeds when there is nothing to report" "$?" 0
 
 echo "== build-env execution refusal (installed artifact) =="
 BUILD_ENV=${TURNSTONE_BUILD_ENV_INSTALLED:-/var/lib/turnstone/build-disk/build-env.sh}
-if [ -f "$BUILD_ENV" ]; then
+if [ "$PORTABLE" = "1" ]; then
+  skip "installed build-env.sh is a deployment fact, not a portable one"
+elif [ -f "$BUILD_ENV" ]; then
   "$BUILD_ENV" -- /bin/true > "$WORK/build-env.out" 2>&1
   rc=$?
   check_rc "build-env execution refuses with exit 64" "$rc" 64
@@ -398,5 +418,22 @@ else
   bad "installed build-env.sh fixture is present at $BUILD_ENV"
 fi
 
-printf 'RESULT pass=%d fail=%d\n' "$PASS" "$FAIL"
-[ "$FAIL" -eq 0 ]
+printf 'RESULT pass=%d fail=%d skip=%d\n' "$PASS" "$FAIL" "$SKIP"
+# A skip is not a pass. Requiring the host class and then skipping it is a
+# failure, so the deployment-acceptance invocation cannot silently narrow itself
+# to the portable contract by exporting the wrong variable.
+if [ "$FAIL" -ne 0 ]; then
+  exit 1
+fi
+if [ "$REQUIRE_HOST" = "1" ] && [ "$SKIP" -ne 0 ]; then
+  printf 'REFUSED: %d host assertion(s) were skipped but the host class was required\n' "$SKIP"
+  exit 1
+fi
+# Portable subsets pass with skips by design. Host runs have nothing to skip, so
+# the default invocation still refuses an unexpectedly skipped assertion: on a
+# host, a skip means the deployed artifact changed shape.
+if [ "$PORTABLE" != "1" ] && [ "$SKIP" -ne 0 ]; then
+  printf 'REFUSED: %d assertion(s) were skipped on a host run\n' "$SKIP"
+  exit 1
+fi
+exit 0

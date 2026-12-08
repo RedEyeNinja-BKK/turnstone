@@ -7,12 +7,23 @@ taking the root filesystem to 85% and blocking work.
 
 ## 1. The rule
 
-Every build goes through the existing guarded direct-build controller on
-Docker-VM. Legacy local campaigns are retired and fail closed:
+Every build goes through the existing guarded direct-build controller. Legacy
+local campaigns are retired and fail closed. The controller lives in the
+agent-stack checkout on this host; the wrapper resolves it rather than
+assuming a path:
 
 ```bash
-/srv/ci/agent-stack-private-development/ci/tools/direct_build_controller.py ...
+# resolved, not hardcoded: the Docker-VM path this document used to name does
+# not exist on this host
+/var/lib/turnstone/github/agent-stack/ci/tools/direct_build_controller.py ...
 ```
+
+Resolution is deterministic: candidates under `TURNSTONE_CONTROLLER_ROOTS`
+(default `/var/lib/turnstone/github`) are sorted, and the first one declaring
+the contract version is selected. When none declares it, the resolver reports
+`UNFIXED` and that path is not offered as a route; when no controller is found
+at all it reports nothing, and the refusal says none is present. `sy-build
+status` prints the raw resolution.
 
 `s status` remains for historical visibility. Nothing is built onto
 `/var/lib/turnstone/`, and nothing falls back to the old SSD or root filesystem.
@@ -40,7 +51,7 @@ reasonable local decision by a session that did not know a convention existed.
 
 | Guarantee | How |
 |---|---|
-| Builds off the root filesystem | the target lives under `/mnt/turnstone-build-ssd`, and the wrapper refuses to build if that filesystem is not the intended disk |
+| Builds off the root filesystem | the target lives under the mount named by `TURNSTONE_BUILD_MNT`, and the wrapper refuses to build if that filesystem is not the intended disk. With no mount set, no target directory is derived at all — an empty prefix would otherwise yield `/targets/...`, a root path that `clean` would act under |
 | One target dir per worktree | derived in the wrapper from the resolved CWD (`<worktree>-<hash>`), so two worktrees cannot overwrite each other's artefacts; `SY_BUILD_TARGET` is the wrapper's own override and exists for the tests |
 | No incremental bloat | `CARGO_INCREMENTAL=0` (incremental state measured 2.1–5.7 GiB per tree) |
 | One campaign at a time | `flock` on `/var/lib/turnstone/.build.lock`, held for the whole cargo lifetime **and inherited by its children** |

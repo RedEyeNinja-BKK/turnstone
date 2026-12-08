@@ -51,77 +51,131 @@ check_rc "status still works" "$?" 0
 if grep -qi 'retired\|centralized' "$WORK/status.out"; then ok "status states centralized posture"; else bad "status does not state centralized posture"; fi
 if grep -q 'a new campaign may start' "$WORK/status.out"; then bad "status still invites a local campaign"; else ok "status does not invite a local campaign"; fi
 
-echo "== resolver body, exercised against synthetic trees =="
-# The resolver reads a search root that defaults to the host's own checkouts.
-# Point it at a fixture root so this test cannot pass because of host state,
-# and so it exercises the real function body rather than grepping for it.
-RES="$WORK/roots"
-mkdir -p "$RES/a/ci/tools" "$RES/b/ci/tools" "$RES/c/ci/tools"
-
+echo "== controller routing: fixed operational location + revision pin =="
 # The wrapper dispatches on its arguments at top level, so the resolver is
 # extracted into its own shell rather than sourced from the wrapper itself.
 python3 - "$TOOLS/sy-build" "$WORK" <<'PYX'
 import pathlib, sys
 src = pathlib.Path(sys.argv[1]).read_text()
-start = src.index("CONTROLLER_FIX_MARKER=")
+start = src.index("CONTROLLER_CHECKOUT=")
 end = src.index("\n# --- commands")
 pathlib.Path(sys.argv[2], "resolver.sh").write_text(
     "log(){ printf '%s\\n' \"$*\"; }\n" + src[start:end])
 PYX
 
-run_resolver() {  # run_resolver <root> -> prints resolver output
-  TURNSTONE_CONTROLLER_ROOTS="$1" bash -c \
-    "source '$WORK/resolver.sh'; resolve_centralized_controller" 2>&1
+# A fixture checkout with a real git repository, so the revision check is
+# exercised as written rather than stubbed out.
+mkgit() {  # mkgit <dir> -> prints the created revision
+  mkdir -p "$1/ci/tools"
+  printf 'SOURCE_SELECTION_CONTRACT = "shared-selection-v2"\n' \
+    > "$1/ci/tools/direct_build_controller.py"
+  git -C "$1" init -q 2>/dev/null
+  git -C "$1" -c user.name=t -c user.email=t@t add -A >/dev/null 2>&1
+  git -C "$1" -c user.name=t -c user.email=t@t commit -qm c >/dev/null 2>&1
+  git -C "$1" rev-parse HEAD
 }
 
-out=$(run_resolver "$RES/a")
-if [ -z "$out" ]; then ok "empty root resolves to nothing (caller prints not-present guidance)"; else bad "empty root resolved to '$out'"; fi
+run_resolver() {  # run_resolver <checkout> <pinned-rev> -> resolver output
+  TURNSTONE_CONTROLLER_CHECKOUT="$1" TURNSTONE_CONTROLLER_REVISION="$2" \
+    bash -c "source '$WORK/resolver.sh'; resolve_centralized_controller" 2>&1
+}
+refusal_for() {
+  TURNSTONE_CONTROLLER_CHECKOUT="$1" TURNSTONE_CONTROLLER_REVISION="$2" \
+    bash -c "source '$WORK/resolver.sh'; centralized_refusal" 2>&1
+}
+# Refusal must EXIT, not merely say something. A verb that prints the right
+# sentence and returns would let a caller continue into the local campaign body.
+refusal_rc_for() {
+  TURNSTONE_CONTROLLER_CHECKOUT="$1" TURNSTONE_CONTROLLER_REVISION="$2" \
+    bash -c "source '$WORK/resolver.sh'; centralized_refusal; echo CONTINUED" 2>/dev/null
+}
+# A revision that cannot exist, used as the "wrong revision" pin.
+PINNED=c0ffee0000000000000000000000000000000000
 
-# B: the superseded controller — carries REVIEWED_SYMLINK_EXCLUSIONS, not the
-# contract version. The old marker would have selected it; the versioned one
-# must not.
-printf 'REVIEWED_SYMLINK_EXCLUSIONS = frozenset({".claude/skills"})\n' \
-  > "$RES/b/ci/tools/direct_build_controller.py"
-out=$(run_resolver "$RES/b")
-case "$out" in
-  UNFIXED:*b*) ok "superseded controller reported UNFIXED, not offered as a route" ;;
-  *) bad "superseded controller was offered: $out" ;;
-esac
-
-# C: the declared contract version is present -> selected.
-printf 'SOURCE_SELECTION_CONTRACT = "shared-selection-v2"\n' \
-  > "$RES/c/ci/tools/direct_build_controller.py"
-out=$(run_resolver "$RES/c")
-case "$out" in
-  "$RES/c/ci/tools/direct_build_controller.py") ok "controller declaring the contract version is selected" ;;
-  *) bad "contract-version controller not selected: $out" ;;
-esac
-
-# The refusal, for the failure shapes, must name the contract marker and must
-# not offer the unfixed path as usable.
-refusal_for() { TURNSTONE_CONTROLLER_ROOTS="$1" bash -c \
-  "source '$WORK/resolver.sh'; centralized_refusal" 2>&1; }
-out=$(refusal_for "$RES/b" || true)
-if printf '%s' "$out" | grep -q 'cannot satisfy'; then ok "refusal explains the controller cannot satisfy the contract"; else bad "refusal does not explain the contract failure"; fi
-if printf '%s' "$out" | grep -q 'shared-selection-v2'; then ok "refusal names the required contract version"; else bad "refusal does not name the required contract version"; fi
-if printf '%s' "$out" | grep -qE 'use /.*direct_build_controller\.py with an owner-authorized run'; then
-  bad "refusal offers the unfixed controller as a usable route"
+# 1. Nothing installed at the operational location -> empty, and the refusal
+#    must say so rather than improvise some other path.
+ABSENT="$WORK/absent-checkout"
+out=$(run_resolver "$ABSENT" "$PINNED")
+if [ -z "$out" ]; then ok "no controller at the operational location resolves to nothing"; else bad "absent checkout resolved to '$out'"; fi
+out=$(refusal_for "$ABSENT" "$PINNED" || true)
+if printf '%s' "$out" | grep -q 'no controller is installed at the operational location'; then
+  ok "refusal states the operational location is empty"
 else
-  ok "refusal does not offer the unfixed controller as a route"
+  bad "refusal does not state the operational location is empty"
 fi
+res=$(refusal_rc_for "$ABSENT" "$PINNED")
+case "$res" in
+  *CONTINUED*) bad "an absent controller does not stop the verb" ;;
+  *) ok "an absent controller stops the verb" ;;
+esac
 
-# Selection must not depend on directory creation order. `find` emits entries in
-# creation order, so a fixture created in descending order can only resolve to
-# the sorted-first candidate if the sort is present.
-D="$RES/order"
-mkdir -p "$D/z/ci/tools"
-printf 'SOURCE_SELECTION_CONTRACT = "shared-selection-v2"\n' > "$D/z/ci/tools/direct_build_controller.py"
-mkdir -p "$D/a/ci/tools"
-printf 'SOURCE_SELECTION_CONTRACT = "shared-selection-v2"\n' > "$D/a/ci/tools/direct_build_controller.py"
-out=$(run_resolver "$D")
+# 2. Checkout at the pinned revision -> selected.
+OK_C="$WORK/ok-checkout"
+OK_REV=$(mkgit "$OK_C")
+out=$(run_resolver "$OK_C" "$OK_REV")
 case "$out" in
-  "$D/a/ci/tools/direct_build_controller.py") ok "selection is sorted, not directory creation order" ;;
-  *) bad "selection followed creation order instead of sorting: $out" ;;
+  "$OK_C/ci/tools/direct_build_controller.py") ok "checkout at the pinned revision is selected" ;;
+  *) bad "checkout at the pinned revision was not selected: $out" ;;
+esac
+
+# 3. Checkout at any other revision -> UNVERIFIED, never a route. This is the
+#    real property: a compatible-looking file is not the accepted bytes.
+out=$(run_resolver "$OK_C" "$PINNED")
+case "$out" in
+  UNVERIFIED:*) ok "checkout at the wrong revision is reported UNVERIFIED" ;;
+  *) bad "wrong-revision checkout was offered as a route: $out" ;;
+esac
+out=$(refusal_for "$OK_C" "$PINNED" || true)
+if printf '%s' "$out" | grep -q 'not the accepted revision'; then
+  ok "refusal states the checkout is not the accepted revision"
+else
+  bad "refusal does not state the revision mismatch"
+fi
+if printf '%s' "$out" | grep -qE 'use /.*direct_build_controller\.py with an owner-authorized run'; then
+  bad "refusal offers a wrong-revision controller as a usable route"
+else
+  ok "refusal does not offer a wrong-revision controller as a route"
+fi
+# The refusal must terminate the verb: a return here reaches the retired
+# campaign body and is indistinguishable from an admitted route.
+res=$(refusal_rc_for "$OK_C" "$PINNED")
+case "$res" in
+  *CONTINUED*) bad "a wrong-revision controller does not stop the verb" ;;
+  *) ok "a wrong-revision controller stops the verb" ;;
+esac
+
+# 4. A controller file outside any git checkout cannot be verified, so it is
+#    refused too: the presence of the file is not identity.
+NOGIT="$WORK/nogit-checkout"
+mkdir -p "$NOGIT/ci/tools"
+printf 'SOURCE_SELECTION_CONTRACT = "shared-selection-v2"\n' \
+  > "$NOGIT/ci/tools/direct_build_controller.py"
+out=$(run_resolver "$NOGIT" "$PINNED")
+case "$out" in
+  UNVERIFIED:*) ok "an unversioned controller cannot satisfy the revision check" ;;
+  *) bad "unversioned controller was offered as a route: $out" ;;
+esac
+res=$(refusal_rc_for "$NOGIT" "$PINNED")
+case "$res" in
+  *CONTINUED*) bad "an unversioned controller does not stop the verb" ;;
+  *) ok "an unversioned controller stops the verb" ;;
+esac
+
+# 5. The resolver must not enumerate other checkouts at all. The decoy carries
+#    the marker AND sits at the pinned revision, so a resolver that searched
+#    would select it: this can only pass if the resolver does not look there.
+DECOY_ROOT="$WORK/decoy-root"
+DECOY_REV=$(mkgit "$DECOY_ROOT/agent-stack")
+out=$(TURNSTONE_CONTROLLER_ROOTS="$DECOY_ROOT" run_resolver "$ABSENT" "$DECOY_REV")
+if [ -z "$out" ]; then ok "a decoy checkout elsewhere on disk is never selected"; else bad "the resolver still searches for controllers: $out"; fi
+
+# 6. The documented pin must be a full 40-hex commit id, not a tag or prefix,
+#    because a short id does not identify the bytes an operator accepted.
+pinned_in_src=$(sed -n 's/^CONTROLLER_REVISION=\${TURNSTONE_CONTROLLER_REVISION:-\([0-9a-f]*\)}$/\1/p' "$TOOLS/sy-build")
+case "$pinned_in_src" in
+  [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f])
+    ok "the accepted controller revision is pinned as a full commit id" ;;
+  *) bad "the accepted controller revision is not a full commit id: '$pinned_in_src'" ;;
 esac
 
 echo "== R7: no old-SSD default in the build path =="

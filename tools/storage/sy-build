@@ -22,15 +22,15 @@
 #   4. SIGKILL cannot be trapped. Cleanup therefore never depends solely on the
 #      trap: a campaign state file is written at start, and the next invocation
 #      reconciles a dead-PID state file before doing anything else.
-#   5. Cleanup is gated on still holding the lock. The earlier draft used
-#      `pgrep cargo`, which could not tell its own finished build from another
-#      session's running build, and silently skipped cleanup when they collided.
+#   5. There is no automatic deletion. Local campaigns are retired, so the
+#      wrapper creates no dev profile to reclaim; `clean` reports a pre-existing
+#      target directory and refuses to remove it.
 #
 # USAGE
 #   sy-build campaign REASON -- cargo build --release
 #   sy-build campaign REASON -- cargo test --workspace
 #   sy-build status
-#   sy-build clean            # explicit dev-profile cleanup, lock-gated
+#   sy-build clean            # report a pre-existing dev profile; never deletes
 set -Eeuo pipefail
 
 TARGET_DIR=${SY_BUILD_TARGET:-/var/lib/turnstone/sytarget}
@@ -220,65 +220,50 @@ acquire_lock() {
 
 # --- centralized seam -------------------------------------------------------
 # Heavy local campaigns and the old build filesystem are retired. The guarded
-# direct-build controller is the existing path for these builds; it lives in the
-# agent-stack checkout on this host, so resolve it rather than assuming a
-# Docker-VM path that does not exist here. This wrapper keeps status/clean for
-# legacy operational visibility only.
+# direct-build controller is the existing path for these builds. This wrapper
+# keeps status/clean for legacy operational visibility only; it never runs a
+# build itself.
 #
-# Resolution is deterministic and refuses a controller that cannot satisfy the
-# archive-correspondence contract. The earlier form took the first `find` hit,
-# which silently selected whichever checkout happened to sort first — measured
-# selecting a 1051-line feature-branch copy of a controller whose comparators
-# refuse every correctly built archive. Naming that path to an operator would
-# send them into the defect this wrapper exists to route around.
-# The marker is the controller's own declared contract version, not a symbol
-# name. `REVIEWED_SYMLINK_EXCLUSIONS` was used here first and was the wrong
-# test: it exists on the superseded controller too (3 occurrences at commit
-# 2353ab35, which has none of the shared selection), so a resolver keyed on it
-# would offer an operator a controller carrying all three source-selection
-# defects this marker is meant to exclude. The contract version cannot be
-# satisfied by bytes that predate it.
-CONTROLLER_FIX_MARKER='SOURCE_SELECTION_CONTRACT = "shared-selection-v2"'
-# Overridable so the resolver can be exercised against fixture trees; the
-# default is the host's checkout root. A resolver that can only be tested by
-# editing its own bytes cannot be tested at all.
-CONTROLLER_SEARCH_ROOTS=${TURNSTONE_CONTROLLER_ROOTS:-/var/lib/turnstone/github}
+# The controller is addressed by a FIXED operational location, not discovered.
+# Searching checkouts for a compatible-looking file was the defect: it offered
+# whatever happened to sort first (measured: a 1051-line feature-branch copy
+# whose comparators refuse every correctly built archive), and a marker grep can
+# only ever prove that some bytes contain a string. Admitted tooling has to be
+# the bytes an operator accepted, at the place the operator put them.
+#
+# Identity is therefore checked by git revision of the checkout that contains
+# the controller, and a mismatch is a refusal, not a fallback.
+CONTROLLER_CHECKOUT=${TURNSTONE_CONTROLLER_CHECKOUT:-/var/lib/turnstone/ci/controller-agent-stack}
+CONTROLLER_PATH="$CONTROLLER_CHECKOUT/ci/tools/direct_build_controller.py"
+# The accepted revision of the operational checkout. Moving this pin is the
+# deliberate act that admits a new controller.
+CONTROLLER_REVISION=${TURNSTONE_CONTROLLER_REVISION:-e5cee187cb481df5c7d200410310d0df0a5e2803}
 resolve_centralized_controller() {
-  if [ -n "${TURNSTONE_DIRECT_BUILD_CONTROLLER:-}" ]; then
-    printf '%s\n' "$TURNSTONE_DIRECT_BUILD_CONTROLLER"
+  [ -f "$CONTROLLER_PATH" ] || return 0
+  local head
+  head=$(git -C "$CONTROLLER_CHECKOUT" rev-parse HEAD 2>/dev/null) || {
+    printf 'UNVERIFIED:%s\n' "$CONTROLLER_PATH"
+    return 0
+  }
+  if [ "$head" != "$CONTROLLER_REVISION" ]; then
+    printf 'UNVERIFIED:%s\n' "$CONTROLLER_PATH"
     return 0
   fi
-  local candidate best=""
-  # Sorted so the choice does not depend on directory order.
-  while IFS= read -r candidate; do
-    [ -n "$candidate" ] || continue
-    [ -f "$candidate" ] || continue
-    if grep -qF "$CONTROLLER_FIX_MARKER" "$candidate" 2>/dev/null; then
-      printf '%s\n' "$candidate"
-      return 0
-    fi
-    [ -n "$best" ] || best="$candidate"
-  done <<EOF
-$(find "$CONTROLLER_SEARCH_ROOTS" -maxdepth 4 -name direct_build_controller.py \
-       -path '*/ci/tools/*' 2>/dev/null | LC_ALL=C sort)
-EOF
-  # No fixed controller: report nothing rather than a path that repeats the
-  # defect. An empty result makes the caller print the "not present" guidance.
-  [ -z "$best" ] || printf 'UNFIXED:%s\n' "$best"
+  printf '%s\n' "$CONTROLLER_PATH"
 }
 CENTRALIZED_CONTROLLER=$(resolve_centralized_controller)
 centralized_refusal() {
   case "$CENTRALIZED_CONTROLLER" in
-    UNFIXED:*)
-      log "heavy local builds are retired; the controller found on this host cannot satisfy"
-      log "the archive-correspondence contract (${CENTRALIZED_CONTROLLER#UNFIXED:})"
-      log "it is not offered as a route: update that checkout or set"
-      log "TURNSTONE_DIRECT_BUILD_CONTROLLER to a controller that carries $CONTROLLER_FIX_MARKER"
+    UNVERIFIED:*)
+      log "heavy local builds are retired; a controller exists at the operational location"
+      log "(${CENTRALIZED_CONTROLLER#UNVERIFIED:}) but it is not the accepted revision"
+      log "expected $CONTROLLER_REVISION in $CONTROLLER_CHECKOUT"
+      log "return that checkout to the accepted revision, or move the pin deliberately"
       ;;
     "")
-      log "heavy local builds are retired; the direct-build controller is not present on this host"
-      log "expected an agent-stack-private-development checkout under /var/lib/turnstone/github"
-      log "set TURNSTONE_DIRECT_BUILD_CONTROLLER to its ci/tools/direct_build_controller.py"
+      log "heavy local builds are retired; no controller is installed at the operational location"
+      log "expected $CONTROLLER_PATH"
+      log "that checkout must be present at revision $CONTROLLER_REVISION"
       ;;
     *)
       log "heavy local builds are retired; use $CENTRALIZED_CONTROLLER with an owner-authorized run"

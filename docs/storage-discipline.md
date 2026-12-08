@@ -8,24 +8,25 @@ taking the root filesystem to 85% and blocking work.
 ## 1. The rule
 
 Every build goes through the existing guarded direct-build controller. Legacy
-local campaigns are retired and fail closed. The controller lives in the
-agent-stack checkout on this host; the wrapper resolves it rather than
-assuming a path:
+local campaigns are retired and fail closed. The controller is addressed by a
+fixed operational location:
 
 ```bash
-# resolved, not hardcoded: the Docker-VM path this document used to name does
-# not exist on this host
-/var/lib/turnstone/github/agent-stack/ci/tools/direct_build_controller.py ...
+/var/lib/turnstone/ci/controller-agent-stack/ci/tools/direct_build_controller.py ...
 ```
 
-Resolution is deterministic: candidates under `TURNSTONE_CONTROLLER_ROOTS`
-(default `/var/lib/turnstone/github`) are sorted, and the first one declaring
-the contract version is selected. When none declares it, the resolver reports
-`UNFIXED` and that path is not offered as a route; when no controller is found
-at all it reports nothing, and the refusal says none is present. `sy-build
-status` prints the raw resolution.
+That checkout is a dedicated clone kept at the accepted revision; it is not a
+development checkout. Identity is checked by git revision of the checkout that
+contains the controller, pinned in the wrapper as `CONTROLLER_REVISION`. A
+checkout at any other revision, or a controller file with no git history behind
+it, is reported `UNVERIFIED` and is not offered as a route. Nothing is
+discovered by searching: an earlier form scanned checkouts for a compatible-
+looking file and selected whatever sorted first, which is not a way to identify
+the bytes an operator accepted. `sy-build status` prints the resolution.
 
-`s status` remains for historical visibility. Nothing is built onto
+Moving the pin is the deliberate act that admits a new controller.
+
+`sy-build status` remains for historical visibility. Nothing is built onto
 `/var/lib/turnstone/`, and nothing falls back to the old SSD or root filesystem.
 
 | Item | Path |

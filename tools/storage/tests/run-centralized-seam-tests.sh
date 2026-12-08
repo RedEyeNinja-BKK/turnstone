@@ -285,7 +285,18 @@ if [ -f "$BUILD_ENV" ]; then
   "$BUILD_ENV" -- /bin/true > "$WORK/build-env.out" 2>&1
   rc=$?
   check_rc "build-env execution refuses with exit 64" "$rc" 64
-  if grep -q 'direct_build_controller.py' "$WORK/build-env.out"; then ok "build-env refusal names the controller seam"; else bad "build-env refusal does not name the controller seam"; fi
+  # The refusal must name a path that EXISTS. Grepping for the basename passes on
+  # any directory string, which is how a dead /srv/ci/... path survived here: the
+  # shell cannot tell an operational path from a plausible-looking one, so the
+  # assertion has to touch the filesystem.
+  named=$(sed -n 's/^[[:space:]]*use \(.*direct_build_controller\.py\) with .*/\1/p' "$WORK/build-env.out" | head -1)
+  if [ -z "$named" ]; then
+    bad "build-env refusal does not name a controller path"
+  elif [ ! -f "$named" ]; then
+    bad "build-env refusal names a controller that does not exist: $named"
+  else
+    ok "build-env refusal names an existing controller: $named"
+  fi
 else
   bad "installed build-env.sh fixture is present at $BUILD_ENV"
 fi

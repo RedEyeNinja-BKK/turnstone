@@ -149,11 +149,39 @@ case "$derived" in
   /targets/*|/*targets*)
     bad "unset BUILD_MNT derived a root-level target dir: $derived" ;;
   "")
-    ok "unset BUILD_MNT derives no target dir (no root-level path to clean)" ;;
+    ok "unset BUILD_MNT derives no target dir" ;;
   *)
     ok "unset BUILD_MNT does not derive a root-level target dir ($derived)" ;;
 esac
 rm -rf -- "$nosd"
+
+# The real hazard is cleanup_dev, not the reported path. With an empty
+# TARGET_DIR, "$TARGET_DIR/debug" is `/debug`; a guard that only checks whether
+# that directory exists would leave the delete armed for the day it appears.
+# Exercise the function itself and require an explicit refusal.
+python3 - "$TOOLS/sy-build" "$WORK" <<'PYX'
+import pathlib, sys
+src = pathlib.Path(sys.argv[1]).read_text()
+start = src.index("cleanup_dev()")
+end = src.index("\ncmd_campaign()")
+body = "log(){ printf '%s\\n' \"$*\"; }\nLOCK_OWNED=1\n" + src[start:end]
+pathlib.Path(sys.argv[2], "cleanup.sh").write_text(body)
+PYX
+for td in "" "relative/path"; do
+  out=$(TARGET_DIR="$td" bash -c "source '$WORK/cleanup.sh'; cleanup_dev test" 2>&1)
+  if printf '%s' "$out" | grep -q 'cleanup REFUSED'; then
+    ok "cleanup refuses an unsafe target dir (${td:-<empty>})"
+  else
+    bad "cleanup did not refuse target dir '${td}': $out"
+  fi
+done
+out=$(TARGET_DIR="$WORK/abs-target" bash -c \
+  "source '$WORK/cleanup.sh'; cleanup_dev test" 2>&1)
+if printf '%s' "$out" | grep -q 'cleanup REFUSED'; then
+  bad "cleanup refused a safe absolute target dir"
+else
+  ok "cleanup proceeds for a safe absolute target dir"
+fi
 
 echo "== build-env execution refusal (installed artifact) =="
 BUILD_ENV=${TURNSTONE_BUILD_ENV_INSTALLED:-/var/lib/turnstone/build-disk/build-env.sh}

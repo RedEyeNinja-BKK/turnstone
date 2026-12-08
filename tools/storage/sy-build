@@ -227,6 +227,17 @@ wait_for_quiescence() {
 # Only ever removes $TARGET_DIR/debug. Never source, never .git, never release.
 cleanup_dev() {
   local why=${1:-exit}
+  # Refuse on an empty or non-absolute target dir before building a path from
+  # it. `"$TARGET_DIR/debug"` with an empty TARGET_DIR is `/debug` — a root
+  # path — so an absent `/debug` would be the only thing standing between this
+  # function and a root-level delete. The guard has to be the value, not the
+  # directory's existence.
+  case "$TARGET_DIR" in
+    /*) ;;
+    *)
+      log "cleanup REFUSED ($why): target directory is unset or not absolute (${TARGET_DIR:-<empty>})"
+      return 0 ;;
+  esac
   [ -d "$TARGET_DIR/debug" ] || return 0
   # Gate on OWNERSHIP, not on a lock probe. A fresh probe on another fd reports
   # "held" when the holder is us, which made cleanup skip itself.

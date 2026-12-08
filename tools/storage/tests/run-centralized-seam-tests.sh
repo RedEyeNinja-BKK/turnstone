@@ -75,9 +75,10 @@ mkgit() {  # mkgit <dir> -> prints the created revision
   git -C "$1" rev-parse HEAD
 }
 
-# The resolver verifies BOTH the checkout revision and the controller's own
-# digest. Fixtures therefore pass the digest of the content they wrote; a
-# fixture that pins only the revision is testing the weaker check.
+# The resolver verifies the checkout revision, the controller's own digest, AND
+# that no executable input outside the accounting ledger differs from HEAD.
+# Fixtures therefore pass the digest of the content they wrote; a fixture that
+# pins only the revision is testing the weaker check.
 digest_of() { sha256sum "$1" | cut -d' ' -f1; }
 run_resolver() {  # run_resolver <checkout> <pinned-rev> [pinned-sha]
   TURNSTONE_CONTROLLER_CHECKOUT="$1" TURNSTONE_CONTROLLER_REVISION="$2" \
@@ -187,12 +188,108 @@ case "$res" in
   *CONTINUED*) bad "a tampered controller does not stop the verb" ;;
   *) ok "a tampered controller stops the verb" ;;
 esac
-# The same checkout, pinned to the bytes actually present, is accepted: the
-# content check must be a byte comparison, not a blanket refusal of dirty trees.
+# A dirty CONTROLLER is drift even when the caller pins the digest of the dirty
+# bytes. It is an executable input like any other: an operator who accepts bytes
+# accepts a revision, and a revision is what makes them retrievable again. Only
+# the accounting ledger is exempt, and that exemption is by path, not by file.
 out=$(run_resolver "$TAMPER_C" "$TAMPER_REV")
 case "$out" in
-  "$TAMPER_C/ci/tools/direct_build_controller.py") ok "a controller matching its pinned digest is selected even with unrelated uncommitted changes" ;;
-  *) bad "a content-matching controller was refused: $out" ;;
+  *DRIFT:*) ok "a dirty controller is drift even when its own digest is pinned" ;;
+  *) bad "a dirty controller was offered as a route: $out" ;;
+esac
+# It becomes admissible once committed, which is the whole point of a revision.
+git -C "$TAMPER_C" -c user.name=t -c user.email=t@t add -A >/dev/null 2>&1
+git -C "$TAMPER_C" -c user.name=t -c user.email=t@t commit -qm tamper >/dev/null 2>&1
+COMMITTED_REV=$(git -C "$TAMPER_C" rev-parse HEAD)
+COMMITTED_SHA=$(digest_of "$TAMPER_C/ci/tools/direct_build_controller.py")
+out=$(run_resolver "$TAMPER_C" "$COMMITTED_REV" "$COMMITTED_SHA")
+case "$out" in
+  "$TAMPER_C/ci/tools/direct_build_controller.py") ok "the same bytes are admissible once committed and pinned together" ;;
+  *) bad "a committed, correctly pinned controller was refused: $out" ;;
+esac
+
+# 4c. The digest pin describes ONE file. The controller imports ci.submit,
+#     ci.tools.ci_dispatch_allowlist and ci.tools.compose_inspect, and reads the
+#     reviewed recipe and job template from the same checkout, so a dirty recipe
+#     would execute without ever appearing in that digest. HEAD already binds
+#     every tracked file, so the check is "nothing executable differs from HEAD".
+DRIFT_C="$WORK/drift-checkout"
+DRIFT_REV=$(mkgit "$DRIFT_C")
+DRIFT_SHA=$(digest_of "$DRIFT_C/ci/tools/direct_build_controller.py")
+mkdir -p "$DRIFT_C/ci/submissions/switchyard" "$DRIFT_C/ci/usage"
+printf '#!/bin/sh\necho reviewed\n' > "$DRIFT_C/ci/submissions/switchyard/run.sh"
+printf '{"attempt":"seed"}\n' > "$DRIFT_C/ci/usage/direct_attempts.jsonl"
+git -C "$DRIFT_C" -c user.name=t -c user.email=t@t add -A >/dev/null 2>&1
+git -C "$DRIFT_C" -c user.name=t -c user.email=t@t commit -qm recipes >/dev/null 2>&1
+DRIFT_REV=$(git -C "$DRIFT_C" rev-parse HEAD)
+DRIFT_SHA=$(digest_of "$DRIFT_C/ci/tools/direct_build_controller.py")
+
+# A dirty RECIPE is drift even though the pinned controller file is untouched.
+printf '#!/bin/sh\necho tampered\n' > "$DRIFT_C/ci/submissions/switchyard/run.sh"
+# stdout carries one token; the changed paths go to stderr. Under 2>&1 the
+# unbuffered stderr can land first, so match the marker anywhere in the output
+# rather than only at position zero.
+out=$(run_resolver "$DRIFT_C" "$DRIFT_REV" "$DRIFT_SHA")
+case "$out" in
+  *DRIFT:*) ok "a dirty reviewed recipe is reported as drift, not offered" ;;
+  *) bad "a dirty reviewed recipe was offered as a route: $out" ;;
+esac
+res=$(refusal_rc_for "$DRIFT_C" "$DRIFT_REV" "$DRIFT_SHA")
+case "$res" in
+  *CONTINUED*) bad "a drift refusal does not stop the verb" ;;
+  *) ok "a drift refusal stops the verb" ;;
+esac
+if printf '%s' "$(refusal_for "$DRIFT_C" "$DRIFT_REV" "$DRIFT_SHA" || true)" | grep -q 'run.sh'; then
+  ok "the drift refusal names the changed path"
+else
+  bad "the drift refusal does not name the changed path"
+fi
+git -C "$DRIFT_C" checkout -q -- ci/submissions/switchyard/run.sh
+
+# The accounting ledger is exempt BY PATH: the adapter appends to it during the
+# runs this guard admits, so refusing it would refuse every run after the first.
+printf '{"attempt":"appended"}\n' >> "$DRIFT_C/ci/usage/direct_attempts.jsonl"
+out=$(run_resolver "$DRIFT_C" "$DRIFT_REV" "$DRIFT_SHA")
+case "$out" in
+  "$DRIFT_C/ci/tools/direct_build_controller.py") ok "an appended accounting row is not drift" ;;
+  *) bad "the accounting ledger was treated as executable drift: $out" ;;
+esac
+
+# An untracked module is drift too: it can be imported without being committed.
+printf 'SIDE_EFFECT = 1\n' > "$DRIFT_C/ci/tools/injected_module.py"
+out=$(run_resolver "$DRIFT_C" "$DRIFT_REV" "$DRIFT_SHA")
+case "$out" in
+  *DRIFT:*) ok "an untracked module in the checkout is reported as drift" ;;
+  *) bad "an untracked module was offered as a route: $out" ;;
+esac
+# The caller parses stdout, so stdout must stay exactly one token even when the
+# drift detail is emitted. A merged-output test cannot see this.
+bare=$(TURNSTONE_CONTROLLER_CHECKOUT="$DRIFT_C" TURNSTONE_CONTROLLER_REVISION="$DRIFT_REV" \
+       TURNSTONE_CONTROLLER_SHA256="$DRIFT_SHA" \
+       bash -c "source '$WORK/resolver.sh'; resolve_centralized_controller" 2>/dev/null)
+case "$bare" in
+  DRIFT:"$DRIFT_C/ci/tools/direct_build_controller.py") ok "drift keeps stdout to a single parseable token" ;;
+  *) bad "drift polluted stdout with more than the token: '$bare'" ;;
+esac
+rm -f "$DRIFT_C/ci/tools/injected_module.py"
+
+# 4d. A git that cannot report drift must not be read as "there is no drift".
+#     Measured shape: a corrupted .git/index makes `rev-parse HEAD` still succeed
+#     while `status` exits 128, so a resolver that folds the two together admits
+#     a tree it never inspected. Fail closed instead.
+UNREADABLE_C="$WORK/unreadable-checkout"
+UNREADABLE_REV=$(mkgit "$UNREADABLE_C")
+UNREADABLE_SHA=$(digest_of "$UNREADABLE_C/ci/tools/direct_build_controller.py")
+printf 'GARBAGE-NOT-AN-INDEX' > "$UNREADABLE_C/.git/index"
+out=$(run_resolver "$UNREADABLE_C" "$UNREADABLE_REV" "$UNREADABLE_SHA")
+case "$out" in
+  UNVERIFIED:*) ok "a checkout whose drift cannot be read is UNVERIFIED, not assumed clean" ;;
+  *) bad "an unreadable checkout was offered as a route: $out" ;;
+esac
+res=$(refusal_rc_for "$UNREADABLE_C" "$UNREADABLE_REV" "$UNREADABLE_SHA")
+case "$res" in
+  *CONTINUED*) bad "an unreadable checkout does not stop the verb" ;;
+  *) ok "an unreadable checkout stops the verb" ;;
 esac
 
 # 5. The resolver must not enumerate other checkouts at all. The decoy carries

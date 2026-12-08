@@ -43,7 +43,7 @@ TARGET_DIR=${SY_BUILD_TARGET:-/var/lib/turnstone/sytarget}
 #     filesystem UUID, not merely that some filesystem is at the path)
 #   * each worktree gets its own target directory, because two worktrees
 #     sharing one target contend on Cargo's lock and can overwrite artefacts
-BUILD_MNT=${TURNSTONE_BUILD_MNT:-/mnt/turnstone-build-ssd}
+BUILD_MNT=${TURNSTONE_BUILD_MNT:-}
 BUILD_ENV=${TURNSTONE_BUILD_ENV:-/var/lib/turnstone/build-disk/build-env.sh}
 
 # Derived from the resolved CWD, not from git: the NFS worktrees trip git's
@@ -315,11 +315,66 @@ acquire_lock() {
 
 # --- centralized seam -------------------------------------------------------
 # Heavy local campaigns and the old build filesystem are retired. The guarded
-# direct-build controller on Docker-VM is the existing path for these builds.
-# This wrapper keeps status/clean for legacy operational visibility only.
-CENTRALIZED_CONTROLLER=${TURNSTONE_DIRECT_BUILD_CONTROLLER:-/srv/ci/agent-stack-private-development/ci/tools/direct_build_controller.py}
+# direct-build controller is the existing path for these builds; it lives in the
+# agent-stack checkout on this host, so resolve it rather than assuming a
+# Docker-VM path that does not exist here. This wrapper keeps status/clean for
+# legacy operational visibility only.
+#
+# Resolution is deterministic and refuses a controller that cannot satisfy the
+# archive-correspondence contract. The earlier form took the first `find` hit,
+# which silently selected whichever checkout happened to sort first — measured
+# selecting a 1051-line feature-branch copy of a controller whose comparators
+# refuse every correctly built archive. Naming that path to an operator would
+# send them into the defect this wrapper exists to route around.
+# The marker is the controller's own declared contract version, not a symbol
+# name. `REVIEWED_SYMLINK_EXCLUSIONS` was used here first and was the wrong
+# test: it exists on the superseded controller too (3 occurrences at commit
+# 2353ab35, which has none of the shared selection), so a resolver keyed on it
+# would offer an operator a controller carrying all three source-selection
+# defects this marker is meant to exclude. The contract version cannot be
+# satisfied by bytes that predate it.
+CONTROLLER_FIX_MARKER='SOURCE_SELECTION_CONTRACT = "shared-selection-v2"'
+resolve_centralized_controller() {
+  if [ -n "${TURNSTONE_DIRECT_BUILD_CONTROLLER:-}" ]; then
+    printf '%s\n' "$TURNSTONE_DIRECT_BUILD_CONTROLLER"
+    return 0
+  fi
+  local candidate best=""
+  # Sorted so the choice does not depend on directory order.
+  while IFS= read -r candidate; do
+    [ -n "$candidate" ] || continue
+    [ -f "$candidate" ] || continue
+    if grep -qF "$CONTROLLER_FIX_MARKER" "$candidate" 2>/dev/null; then
+      printf '%s\n' "$candidate"
+      return 0
+    fi
+    [ -n "$best" ] || best="$candidate"
+  done <<EOF
+$(find /var/lib/turnstone/github -maxdepth 4 -name direct_build_controller.py \
+       -path '*/ci/tools/*' 2>/dev/null | LC_ALL=C sort)
+EOF
+  # No fixed controller: report nothing rather than a path that repeats the
+  # defect. An empty result makes the caller print the "not present" guidance.
+  [ -z "$best" ] || printf 'UNFIXED:%s\n' "$best"
+}
+CENTRALIZED_CONTROLLER=$(resolve_centralized_controller)
 centralized_refusal() {
-  log "heavy local builds are retired; use $CENTRALIZED_CONTROLLER with an owner-authorized run"
+  case "$CENTRALIZED_CONTROLLER" in
+    UNFIXED:*)
+      log "heavy local builds are retired; the controller found on this host cannot satisfy"
+      log "the archive-correspondence contract (${CENTRALIZED_CONTROLLER#UNFIXED:})"
+      log "it is not offered as a route: update that checkout or set"
+      log "TURNSTONE_DIRECT_BUILD_CONTROLLER to a controller that carries $CONTROLLER_FIX_MARKER"
+      ;;
+    "")
+      log "heavy local builds are retired; the direct-build controller is not present on this host"
+      log "expected an agent-stack-private-development checkout under /var/lib/turnstone/github"
+      log "set TURNSTONE_DIRECT_BUILD_CONTROLLER to its ci/tools/direct_build_controller.py"
+      ;;
+    *)
+      log "heavy local builds are retired; use $CENTRALIZED_CONTROLLER with an owner-authorized run"
+      ;;
+  esac
   log "no old-SSD fallback, no silent root fallback and no unguarded local execution"
   exit 64
 }

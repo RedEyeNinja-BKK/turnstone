@@ -22,15 +22,15 @@
 #   4. SIGKILL cannot be trapped. Cleanup therefore never depends solely on the
 #      trap: a campaign state file is written at start, and the next invocation
 #      reconciles a dead-PID state file before doing anything else.
-#   5. Cleanup is gated on still holding the lock. The earlier draft used
-#      `pgrep cargo`, which could not tell its own finished build from another
-#      session's running build, and silently skipped cleanup when they collided.
+#   5. There is no automatic deletion. Local campaigns are retired, so the
+#      wrapper creates no dev profile to reclaim; `clean` reports a pre-existing
+#      target directory and refuses to remove it.
 #
 # USAGE
 #   sy-build campaign REASON -- cargo build --release
 #   sy-build campaign REASON -- cargo test --workspace
 #   sy-build status
-#   sy-build clean            # explicit dev-profile cleanup, lock-gated
+#   sy-build clean            # report a pre-existing dev profile; never deletes
 set -Eeuo pipefail
 
 TARGET_DIR=${SY_BUILD_TARGET:-/var/lib/turnstone/sytarget}
@@ -43,18 +43,25 @@ TARGET_DIR=${SY_BUILD_TARGET:-/var/lib/turnstone/sytarget}
 #     filesystem UUID, not merely that some filesystem is at the path)
 #   * each worktree gets its own target directory, because two worktrees
 #     sharing one target contend on Cargo's lock and can overwrite artefacts
-BUILD_MNT=${TURNSTONE_BUILD_MNT:-/mnt/turnstone-build-ssd}
+BUILD_MNT=${TURNSTONE_BUILD_MNT:-}
 BUILD_ENV=${TURNSTONE_BUILD_ENV:-/var/lib/turnstone/build-disk/build-env.sh}
 
 # Derived from the resolved CWD, not from git: the NFS worktrees trip git's
 # dubious-ownership check, which would make the target directory depend on
 # whether a safe.directory exception happened to exist.
 if [ -z "${SY_BUILD_TARGET+x}" ]; then
-  _pwd_real=$(pwd -P)
-  _wt_name=$(basename "$_pwd_real" | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')
-  _wt_hash=$(printf '%s' "$_pwd_real" | sha256sum | cut -c1-12)
-  TARGET_DIR="$BUILD_MNT/targets/${_wt_name}-${_wt_hash}"
-  unset _pwd_real _wt_name _wt_hash
+  if [ -z "$BUILD_MNT" ]; then
+    # An unset build mount must not derive a target directory at all. With an
+    # empty prefix the path would be /targets/... — a root path. R7 removes the
+    # old-SSD default; it must not replace it with an unbounded root path.
+    TARGET_DIR=""
+  else
+    _pwd_real=$(pwd -P)
+    _wt_name=$(basename "$_pwd_real" | tr -cs 'A-Za-z0-9._-' '-' | sed 's/-$//')
+    _wt_hash=$(printf '%s' "$_pwd_real" | sha256sum | cut -c1-12)
+    TARGET_DIR="$BUILD_MNT/targets/${_wt_name}-${_wt_hash}"
+    unset _pwd_real _wt_name _wt_hash
+  fi
 fi
 LOCK_FILE=${SY_BUILD_LOCK:-/var/lib/turnstone/.build.lock}
 STATE_FILE=${SY_BUILD_STATE:-/var/lib/turnstone/.build-campaign}
@@ -135,107 +142,7 @@ write_state() {
 clear_state() { rm -f "$STATE_FILE"; }
 
 # --- quiescence ------------------------------------------------------------
-# Deleting a tree that a still-running child is writing to would truncate its
-# output and present as a source failure. Before any removal we must be able to
-# show that no descendant of this wrapper, and no builder working under the
-# target directory, is still alive. If we cannot show that, we do not delete.
-#
-# Returns 0 when quiescent, 1 when work is still in flight.
-processes_in_my_group() {
-  local pgid=$1 p stat
-  for p in /proc/[0-9]*; do
-    [ -r "$p/stat" ] || continue
-    stat=$(cat "$p/stat" 2>/dev/null) || continue
-    # field 5 is pgrp; comm may contain spaces so strip through the last ')'
-    set -- ${stat##*) }
-    [ "${3:-}" = "$pgid" ] && echo "${p#/proc/}"
-  done
-}
 
-# Any process with an OPEN FILE inside the tree is the authoritative signal:
-# it is the condition that makes deletion destructive. It catches detached
-# grandchildren that changed process group or session, which a pgid scan misses.
-holders_in_target() {
-  local p fd target
-  target=$(readlink -f "$TARGET_DIR" 2>/dev/null || printf '%s' "$TARGET_DIR")
-  for p in /proc/[0-9]*; do
-    for fd in "$p"/fd/*; do
-      [ -e "$fd" ] || continue
-      local l
-      l=$(readlink "$fd" 2>/dev/null) || continue
-      case "$l" in
-        "$target"|"$target"/*) echo "${p#/proc/}"; break ;;
-      esac
-    done
-  done
-}
-
-builders_under_target() {
-  local p c
-  for p in /proc/[0-9]*; do
-    c=$(readlink "$p/cwd" 2>/dev/null) || continue
-    case "$c" in
-      "$TARGET_DIR"|"$TARGET_DIR"/*) echo "${p#/proc/}"; continue ;;
-    esac
-  done
-  # cargo/rustc anywhere is also disqualifying: it may be writing here even if
-  # its cwd is the source tree.
-  pgrep -x cargo 2>/dev/null
-  pgrep -x rustc 2>/dev/null
-}
-
-wait_for_quiescence() {
-  local deadline=$(( SECONDS + QUIESCE_TIMEOUT ))
-  local childpgid busy
-  # Check the CHILD's process group, never our own. This wrapper is not a
-  # session leader: its own group is the parent agent shell's group, so
-  # scanning it would find unrelated long-lived processes and refuse cleanup
-  # forever. The child group is created by `set -m` and contains exactly the
-  # build and its descendants.
-  childpgid=${CHILD_PID:-0}
-  while [ "$SECONDS" -lt "$deadline" ]; do
-    busy=""
-    if [ "$childpgid" -gt 1 ] 2>/dev/null; then
-      busy=$(processes_in_my_group "$childpgid" | head -3)
-    fi
-    if [ -z "$busy" ]; then
-      # open handles are checked first: they are decisive, and they survive
-      # setsid / process-group changes.
-      busy=$(holders_in_target | head -3)
-    fi
-    if [ -z "$busy" ]; then
-      busy=$(builders_under_target | head -3)
-    fi
-    if [ -z "$busy" ]; then
-      return 0
-    fi
-    sleep 1
-  done
-  log "NOT QUIESCENT after ${QUIESCE_TIMEOUT}s; still alive: $(echo $busy | tr '\n' ' ')"
-  return 1
-}
-
-# --- cleanup ---------------------------------------------------------------
-# Only ever removes $TARGET_DIR/debug. Never source, never .git, never release.
-cleanup_dev() {
-  local why=${1:-exit}
-  [ -d "$TARGET_DIR/debug" ] || return 0
-  # Gate on OWNERSHIP, not on a lock probe. A fresh probe on another fd reports
-  # "held" when the holder is us, which made cleanup skip itself.
-  if [ "$LOCK_OWNED" -ne 1 ]; then
-    log "cleanup skipped ($why): this process does not own the build lock"
-    return 0
-  fi
-  # Fail closed: if work is still in flight we leave the tree alone and say so.
-  if ! wait_for_quiescence; then
-    log "cleanup REFUSED ($why): descendants still running; leaving $TARGET_DIR/debug intact"
-    log "  reclaim later with: sy-build clean (after 'sy-build status' shows no build)"
-    return 0
-  fi
-  local mib; mib=$(du -xs --block-size=1M "$TARGET_DIR/debug" 2>/dev/null | cut -f1 || echo 0)
-  rm -rf -- "$TARGET_DIR/debug"
-  log "cleanup ($why): removed $TARGET_DIR/debug (${mib} MiB)"
-}
 
 on_signal() {
   local sig=$1
@@ -249,14 +156,12 @@ on_signal() {
     # stop too. Falls back to the direct child if the group is gone.
     kill -TERM "-$CHILD_PID" 2>/dev/null || kill -TERM "$CHILD_PID" 2>/dev/null || true
   fi
-  cleanup_dev "signal SIG$sig" || true
   clear_state || true
   trap - EXIT
   exit 130
 }
 on_exit() {
   local rc=$?
-  cleanup_dev "exit rc=$rc" || true
   clear_state || true
   return "$rc"
 }
@@ -315,11 +220,55 @@ acquire_lock() {
 
 # --- centralized seam -------------------------------------------------------
 # Heavy local campaigns and the old build filesystem are retired. The guarded
-# direct-build controller on Docker-VM is the existing path for these builds.
-# This wrapper keeps status/clean for legacy operational visibility only.
-CENTRALIZED_CONTROLLER=${TURNSTONE_DIRECT_BUILD_CONTROLLER:-/srv/ci/agent-stack-private-development/ci/tools/direct_build_controller.py}
+# direct-build controller is the existing path for these builds. This wrapper
+# keeps status/clean for legacy operational visibility only; it never runs a
+# build itself.
+#
+# The controller is addressed by a FIXED operational location, not discovered.
+# Searching checkouts for a compatible-looking file was the defect: it offered
+# whatever happened to sort first (measured: a 1051-line feature-branch copy
+# whose comparators refuse every correctly built archive), and a marker grep can
+# only ever prove that some bytes contain a string. Admitted tooling has to be
+# the bytes an operator accepted, at the place the operator put them.
+#
+# Identity is therefore checked by git revision of the checkout that contains
+# the controller, and a mismatch is a refusal, not a fallback.
+CONTROLLER_CHECKOUT=${TURNSTONE_CONTROLLER_CHECKOUT:-/var/lib/turnstone/ci/controller-agent-stack}
+CONTROLLER_PATH="$CONTROLLER_CHECKOUT/ci/tools/direct_build_controller.py"
+# The accepted revision of the operational checkout. Moving this pin is the
+# deliberate act that admits a new controller.
+CONTROLLER_REVISION=${TURNSTONE_CONTROLLER_REVISION:-e5cee187cb481df5c7d200410310d0df0a5e2803}
+resolve_centralized_controller() {
+  [ -f "$CONTROLLER_PATH" ] || return 0
+  local head
+  head=$(git -C "$CONTROLLER_CHECKOUT" rev-parse HEAD 2>/dev/null) || {
+    printf 'UNVERIFIED:%s\n' "$CONTROLLER_PATH"
+    return 0
+  }
+  if [ "$head" != "$CONTROLLER_REVISION" ]; then
+    printf 'UNVERIFIED:%s\n' "$CONTROLLER_PATH"
+    return 0
+  fi
+  printf '%s\n' "$CONTROLLER_PATH"
+}
+CENTRALIZED_CONTROLLER=$(resolve_centralized_controller)
 centralized_refusal() {
-  log "heavy local builds are retired; use $CENTRALIZED_CONTROLLER with an owner-authorized run"
+  case "$CENTRALIZED_CONTROLLER" in
+    UNVERIFIED:*)
+      log "heavy local builds are retired; a controller exists at the operational location"
+      log "(${CENTRALIZED_CONTROLLER#UNVERIFIED:}) but it is not the accepted revision"
+      log "expected $CONTROLLER_REVISION in $CONTROLLER_CHECKOUT"
+      log "return that checkout to the accepted revision, or move the pin deliberately"
+      ;;
+    "")
+      log "heavy local builds are retired; no controller is installed at the operational location"
+      log "expected $CONTROLLER_PATH"
+      log "that checkout must be present at revision $CONTROLLER_REVISION"
+      ;;
+    *)
+      log "heavy local builds are retired; use $CENTRALIZED_CONTROLLER with an owner-authorized run"
+      ;;
+  esac
   log "no old-SSD fallback, no silent root fallback and no unguarded local execution"
   exit 64
 }
@@ -381,10 +330,17 @@ cmd_campaign() {
 }
 
 cmd_clean() {
+  # This verb existed to delete a dev profile the wrapper created. With local
+  # campaigns retired there is no such profile, and keeping a deletion verb for
+  # an obsolete execution path is a destructive capability with no legitimate
+  # caller. It reports instead of deleting.
   reconcile_orphan
-  acquire_lock
-  log "explicit cleanup requested"
-  cleanup_dev "explicit"
+  log "cleanup is retired: local campaigns are retired, so this wrapper creates no dev profile"
+  if [ -n "${TARGET_DIR:-}" ] && [ -d "$TARGET_DIR/debug" ]; then
+    log "found a pre-existing $TARGET_DIR/debug; not removing it"
+    log "remove it yourself after confirming that path is the one you mean"
+    return 3
+  fi
   return 0
 }
 

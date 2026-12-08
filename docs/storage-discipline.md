@@ -7,14 +7,26 @@ taking the root filesystem to 85% and blocking work.
 
 ## 1. The rule
 
-Every build goes through the existing guarded direct-build controller on
-Docker-VM. Legacy local campaigns are retired and fail closed:
+Every build goes through the existing guarded direct-build controller. Legacy
+local campaigns are retired and fail closed. The controller is addressed by a
+fixed operational location:
 
 ```bash
-/srv/ci/agent-stack-private-development/ci/tools/direct_build_controller.py ...
+/var/lib/turnstone/ci/controller-agent-stack/ci/tools/direct_build_controller.py ...
 ```
 
-`s status` remains for historical visibility. Nothing is built onto
+That checkout is a dedicated clone kept at the accepted revision; it is not a
+development checkout. Identity is checked by git revision of the checkout that
+contains the controller, pinned in the wrapper as `CONTROLLER_REVISION`. A
+checkout at any other revision, or a controller file with no git history behind
+it, is reported `UNVERIFIED` and is not offered as a route. Nothing is
+discovered by searching: an earlier form scanned checkouts for a compatible-
+looking file and selected whatever sorted first, which is not a way to identify
+the bytes an operator accepted. `sy-build status` prints the resolution.
+
+Moving the pin is the deliberate act that admits a new controller.
+
+`sy-build status` remains for historical visibility. Nothing is built onto
 `/var/lib/turnstone/`, and nothing falls back to the old SSD or root filesystem.
 
 | Item | Path |
@@ -40,7 +52,7 @@ reasonable local decision by a session that did not know a convention existed.
 
 | Guarantee | How |
 |---|---|
-| Builds off the root filesystem | the target lives under `/mnt/turnstone-build-ssd`, and the wrapper refuses to build if that filesystem is not the intended disk |
+| Builds off the root filesystem | the target lives under the mount named by `TURNSTONE_BUILD_MNT`, and the wrapper refuses to build if that filesystem is not the intended disk. With no mount set, no target directory is derived at all — an empty prefix would otherwise yield `/targets/...`, a root path that `clean` would act under |
 | One target dir per worktree | derived in the wrapper from the resolved CWD (`<worktree>-<hash>`), so two worktrees cannot overwrite each other's artefacts; `SY_BUILD_TARGET` is the wrapper's own override and exists for the tests |
 | No incremental bloat | `CARGO_INCREMENTAL=0` (incremental state measured 2.1–5.7 GiB per tree) |
 | One campaign at a time | `flock` on `/var/lib/turnstone/.build.lock`, held for the whole cargo lifetime **and inherited by its children** |

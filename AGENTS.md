@@ -5,10 +5,19 @@ this host. Normative, not advisory.
 
 ## Builds
 
-- Heavy local Cargo builds are retired. Use the existing guarded Docker-VM
-  direct-build controller with an owner-authorized run:
-  `/srv/ci/agent-stack-private-development/ci/tools/direct_build_controller.py`.
+- Heavy local Cargo builds are retired. Use the existing guarded direct-build
+  controller with an owner-authorized run:
+  `/var/lib/turnstone/ci/controller-agent-stack/ci/tools/direct_build_controller.py`.
+  The controller is coordinator-side — it runs on this host and reaches
+  Docker-VM over the Dockhand seam. `/srv/ci` is Docker-VM storage (inbox,
+  sources, reports) and holds no controller.
   Do not create a new local build environment or a new orchestration layer.
+- The controller is admitted by **both** `CONTROLLER_REVISION` and
+  `CONTROLLER_SHA256` in `tools/storage/sy-build`. The revision says which tree
+  the bytes belong to; the digest says which bytes run. The operational
+  checkout is expected to be dirty (the adapter appends to
+  `ci/usage/direct_attempts.jsonl`), so the digest is what makes that safe.
+  Bump both together.
 - The installed `/var/lib/turnstone/bin/sy-build` now refuses `campaign`
   invocations with exit 64. `/var/lib/turnstone/build-disk/build-env.sh` refuses
   `--`, `--env`, and `-- CMD` with exit 64. These failures are intentional and

@@ -16,15 +16,34 @@ fixed operational location:
 ```
 
 That checkout is a dedicated clone kept at the accepted revision; it is not a
-development checkout. Identity is checked by git revision of the checkout that
-contains the controller, pinned in the wrapper as `CONTROLLER_REVISION`. A
-checkout at any other revision, or a controller file with no git history behind
-it, is reported `UNVERIFIED` and is not offered as a route. Nothing is
-discovered by searching: an earlier form scanned checkouts for a compatible-
-looking file and selected whatever sorted first, which is not a way to identify
-the bytes an operator accepted. `sy-build status` prints the resolution.
+development checkout. Identity is checked **two** ways, both pinned in the
+wrapper:
 
-Moving the pin is the deliberate act that admits a new controller.
+| Pin | Describes |
+|---|---|
+| `CONTROLLER_REVISION` | the tree the controller belongs to |
+| `CONTROLLER_SHA256` | the bytes that actually run |
+
+A checkout at any other revision, a controller file that hashes to anything
+else, or a controller file with no git history behind it, is reported
+`UNVERIFIED` and is not offered as a route.
+
+The digest pin is not redundant. The operational checkout is *expected* to
+carry uncommitted changes — the adapter appends every attempt to
+`ci/usage/direct_attempts.jsonl` — so "clean tree" cannot be a precondition.
+A revision-only pin cannot distinguish *the accepted controller plus the usage
+ledger* from *the accepted controller with an edit*. Measured 2026-12-08: an
+identical controller with one appended comment, `HEAD` unchanged, passed a
+revision-only check. Both pins must match.
+
+Nothing is discovered by searching: an earlier form scanned checkouts for a
+compatible-looking file and selected whatever sorted first, which is not a way
+to identify the bytes an operator accepted. `sy-build status` prints the
+resolution.
+
+Moving either pin is the deliberate act that admits a new controller, and the
+two move together: bump `CONTROLLER_REVISION` to the commit that carries the
+new controller and `CONTROLLER_SHA256` to that file's digest at that commit.
 
 `sy-build status` remains for historical visibility. Nothing is built onto
 `/var/lib/turnstone/`, and nothing falls back to the old SSD or root filesystem.

@@ -1,9 +1,15 @@
 # Storage controller — install correspondence receipt, 2026-12-09
 
-Status: **CORRESPONDENCE ESTABLISHED, NOT FULLY CONVERGED.** Five of the seven
-installed files are recorded here against their source; two are recorded as
-**host-local edits with no committed source**. This document states which is
-which and does not claim that the installed set equals the branch tree.
+Status: **CORRESPONDENCE ESTABLISHED.** Four of the seven installed files
+correspond to committed source; three are **host-local edits with no committed
+source**. This document states which is which, and the exact installed bytes are
+preserved in [`storage-installed-snapshot-20261209/`](storage-installed-snapshot-20261209/README.md)
+so the gap is closed by a snapshot rather than by a claim.
+
+That snapshot is a record of what was installed. It is **not** a test
+certification: the branch suites encode the older contract and fail against this
+generation. Snapshot identity and test certification are separate facts, and only
+the first is established here.
 
 Authoritative repository: `RedEyeNinja-BKK/turnstone` (public, default `main`).
 The controller has never lived in `agent-stack-private-development`; that repo
@@ -67,6 +73,12 @@ What the installed generation adds over the branch tip:
 
 This is why the pair was installed together. It is also why the installed set
 must not be described as "the branch tree".
+
+The exact bytes are preserved, byte-for-byte, in
+[`storage-installed-snapshot-20261209/installed/`](storage-installed-snapshot-20261209/installed/),
+with `MANIFEST.sha256` and the authoritative modes in `MODES.tsv`. That snapshot
+is the preservation of the generation described in this section; this document is
+the provenance record around it.
 
 ## 3. Test correspondence
 

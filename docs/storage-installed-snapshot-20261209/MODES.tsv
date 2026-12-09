@@ -1,0 +1,14 @@
+# Authoritative file modes for the installed snapshot.
+#
+# Git records only the executable bit, so it cannot distinguish 0555 from
+# 0755. The MODE column here is authoritative and must be reapplied on
+# restore:  chmod $(awk '$3 == "<file>" {print $1}' MODES.tsv) <dest>
+#
+# MODE  BYTES  FILE
+755   21450  storage-policy.sh
+755   12324  storage-prune.sh
+555   12671  storage-daily.sh
+555    7712  storage-detect.sh
+555    5558  storage-alert.sh
+755    5821  storage-monitor.sh
+755    7186  storage-sample.sh

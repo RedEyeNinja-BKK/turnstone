@@ -3,9 +3,10 @@
 #
 # Covers the gaps that disk-usage monitoring cannot see:
 #
-#   1. a cargo/rustc process NOT running under sy-build
+#   1. a cargo/rustc process running on this host at all — heavy local builds
+#      are retired, so any local compile is outside the sanctioned path
 #   2. a CARGO_TARGET_DIR that is not the canonical one
-#   3. an in-tree target/ directory that sy-build never created
+#   3. an in-tree target/ directory
 #   4. abandoned build output (no writes for N days)
 #   5. more than one concurrent build campaign
 #   6. filesystem growth since the previous sample

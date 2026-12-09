@@ -129,31 +129,60 @@ ck "repeated proposals counted once" "$m" 100
 echo "== alerts: storm suppression and delivery =="
 ALERT="$TOOLS/storage-alert.sh"
 export STORAGE_ALERT_STATE="$WORK/alert.state" STORAGE_ALERT_QUEUE="$WORK/alert.queue"
+# The alert fixture pins the ANCHOR to a controlled target instead of inheriting
+# the host's root filesystem. These cases assert transition logic - silent, once,
+# not-again, reminder, recovery - and that logic is only observable if the suite
+# owns the utilisation input. Measuring `/` made the result depend on how full
+# the real host happened to be: at 70% the "baseline is silent" case fired a WARN
+# that no code change could suppress, and eight cascading count assertions failed.
+# STORAGE_TARGETS is the scripts' own documented selector for what to measure, so
+# this pins the input without touching a production threshold. The production
+# defaults (70/85/92) are unchanged and no alert state is manipulated.
+#
+# The fixture must sit on a filesystem whose utilisation is known and stable. A
+# directory under $WORK inherits the anchor's device and therefore measures `/`
+# again, so it reproduces the defect instead of removing it. /dev/shm is a
+# separate tmpfs at ~1%, writable by the service account, and holds nothing
+# durable, which is exactly what a fixture needs.
+ALERT_FIXTURE=$(mktemp -d /dev/shm/alert-anchor-XXXXXX)
+trap 'rmdir "$ALERT_FIXTURE" 2>/dev/null' EXIT
+export STORAGE_TARGETS="$ALERT_FIXTURE" STORAGE_OPTIONAL_TARGETS=
+
+# Self-calibrating thresholds: the fixture measures its OWN utilisation and the
+# thresholds are derived from that number, so the assertions mean the same thing
+# on a 1%-full tmpfs as on a 70%-full root. A fixed `WARN_PCT=20` was only ever
+# valid while the measured filesystem happened to sit below 20; it is not a
+# statement about production thresholds, which stay at 70/85/92.
+FIX_PCT=$(df -P "$ALERT_FIXTURE" | awk 'NR==2{gsub("%","",$5); print $5+0}')
+[ -n "$FIX_PCT" ] || FIX_PCT=1
+AT_WARN=$FIX_PCT                 # >= this is WARN
+BELOW_WARN=$((FIX_PCT + 1))      # > this is OK (silent, and recovery)
+
 : > "$STORAGE_ALERT_QUEUE"
-"$ALERT" >/dev/null 2>&1
+STORAGE_WARN_PCT=$BELOW_WARN "$ALERT" >/dev/null 2>&1
 n=$(grep -c 'turnstone storage' "$STORAGE_ALERT_QUEUE" 2>/dev/null || true)
 ck "baseline run is silent" "$n" 0
 
-STORAGE_WARN_PCT=20 "$ALERT" >/dev/null 2>&1
+STORAGE_WARN_PCT=$AT_WARN "$ALERT" >/dev/null 2>&1
 n=$(grep -c 'turnstone storage' "$STORAGE_ALERT_QUEUE" 2>/dev/null || true)
 ck "entering WARN alerts once" "$n" 1
 
-STORAGE_WARN_PCT=20 "$ALERT" >/dev/null 2>&1
+STORAGE_WARN_PCT=$AT_WARN "$ALERT" >/dev/null 2>&1
 n=$(grep -c 'turnstone storage' "$STORAGE_ALERT_QUEUE" 2>/dev/null || true)
 ck "repeated WARN does not re-alert" "$n" 1
 
-STORAGE_WARN_PCT=20 STORAGE_ALERT_REMIND_HOURS=0 "$ALERT" >/dev/null 2>&1
+STORAGE_WARN_PCT=$AT_WARN STORAGE_ALERT_REMIND_HOURS=0 "$ALERT" >/dev/null 2>&1
 n=$(grep -c 'turnstone storage' "$STORAGE_ALERT_QUEUE" 2>/dev/null || true)
 ck "reminder fires when due" "$n" 2
 
-"$ALERT" >/dev/null 2>&1
+STORAGE_WARN_PCT=$BELOW_WARN "$ALERT" >/dev/null 2>&1
 n=$(grep -c 'turnstone storage' "$STORAGE_ALERT_QUEUE" 2>/dev/null || true)
 ck "recovery alerts once" "$n" 3
 
 : > "$STORAGE_ALERT_QUEUE"; rm -f "$STORAGE_ALERT_STATE"
-"$ALERT" >/dev/null 2>&1
+STORAGE_WARN_PCT=$BELOW_WARN "$ALERT" >/dev/null 2>&1
 DELIVERED="$WORK/delivered.txt"; : > "$DELIVERED"
-STORAGE_ALERT_CMD="tee -a $DELIVERED" STORAGE_WARN_PCT=20 "$ALERT" >/dev/null 2>&1
+STORAGE_ALERT_CMD="tee -a $DELIVERED" STORAGE_WARN_PCT=$AT_WARN "$ALERT" >/dev/null 2>&1
 n=$(grep -c 'turnstone storage' "$DELIVERED" 2>/dev/null || true)
 q=$(grep -c 'turnstone storage' "$STORAGE_ALERT_QUEUE" 2>/dev/null || true)
 ck "working dispatcher delivers" "$n" 1
@@ -162,6 +191,9 @@ ck "delivered alert is not also queued" "$q" 0
 echo "== sampler: 15-minute capacity sampling =="
 SM="$TOOLS/storage-sample.sh"
 export STORAGE_SAMPLE_LOG="$WORK/samples.log" STORAGE_SAMPLE_STATE="$WORK/sample.state"
+# Same reason as the alert fixture above: pin the anchor so the sampler's
+# transition assertions do not depend on the host's current utilisation.
+export STORAGE_SAMPLE_ANCHOR_OVERRIDE="$ALERT_FIXTURE"
 : > "$STORAGE_SAMPLE_LOG"; rm -f "$STORAGE_SAMPLE_STATE"
 
 "$SM" >/dev/null 2>&1; ck "sampler exits 0 when healthy" "$?" 0
@@ -182,14 +214,14 @@ ck "second sample appended" "$n" 2
 n=$(grep -c 'alert_level=util_' "$STORAGE_LOG" 2>/dev/null || true)
 ck "no alert while healthy" "$n" 0
 
-STORAGE_WARN_PCT=20 "$SM" >/dev/null 2>&1
+STORAGE_WARN_PCT=$AT_WARN "$SM" >/dev/null 2>&1
 n=$(grep -c 'alert_level=util_warn' "$STORAGE_LOG" 2>/dev/null || true)
 ck "warn transition alerts once" "$n" 1
-STORAGE_WARN_PCT=20 "$SM" >/dev/null 2>&1
-STORAGE_WARN_PCT=20 "$SM" >/dev/null 2>&1
+STORAGE_WARN_PCT=$AT_WARN "$SM" >/dev/null 2>&1
+STORAGE_WARN_PCT=$AT_WARN "$SM" >/dev/null 2>&1
 n=$(grep -c 'alert_level=util_warn' "$STORAGE_LOG" 2>/dev/null || true)
 ck "sustained warn does not re-alert" "$n" 1
-"$SM" >/dev/null 2>&1
+STORAGE_WARN_PCT=$BELOW_WARN "$SM" >/dev/null 2>&1
 n=$(grep -c 'alert_level=util_recovered' "$STORAGE_LOG" 2>/dev/null || true)
 ck "recovery alerts once" "$n" 1
 

@@ -79,77 +79,50 @@ chmod 0755 "$WORK/bin/build-env-ok.sh"
 export TURNSTONE_BUILD_ENV="$WORK/bin/build-env-ok.sh"
 SYB="$TOOLS/sy-build"
 
-echo "== build wrapper: lifecycle =="
-"$SYB" campaign "normal" -- cargo build >/dev/null 2>&1; check_rc "normal exit" "$?" 0
-[ -d "$SY_BUILD_TARGET/debug" ] && r=present || r=absent; check_eq "dev profile cleaned on success" "$r" absent
-
-MOCK_FAIL=9 "$SYB" campaign "fail" -- cargo build >/dev/null 2>&1; check_rc "failure status propagated" "$?" 9
-[ -d "$SY_BUILD_TARGET/debug" ] && r=present || r=absent; check_eq "dev profile cleaned on failure" "$r" absent
-
-rm -rf "$SY_BUILD_TARGET"
-"$SYB" campaign "fresh" -- cargo build >/dev/null 2>&1; check_rc "missing target dir is created" "$?" 0
-: > "$SY_BUILD_LOCK"
-"$SYB" campaign "stale" -- cargo build >/dev/null 2>&1; check_rc "stale lock file is harmless" "$?" 0
-
-echo "== build wrapper: budget and locking =="
-SY_BUILD_MIN_FREE_GIB=999999 "$SYB" campaign "space" -- cargo build >/dev/null 2>&1
-check_rc "insufficient space refused" "$?" 4
-
-MOCK_SLEEP=4 "$SYB" campaign "first" -- cargo build >/dev/null 2>&1 & FIRST=$!
-sleep 1
-"$SYB" campaign "second" -- cargo build >/dev/null 2>&1; check_rc "concurrent campaign refused" "$?" 3
-wait "$FIRST"; check_rc "first campaign completed" "$?" 0
-( exec 8>"$SY_BUILD_LOCK"; flock -n 8 ) 2>/dev/null && lk=free || lk=held
-check_eq "lock released after campaign" "$lk" free
-
-echo "== build wrapper: signal safety =="
-MOCK_SLEEP=15 MOCK_ATTACHED=1 MOCK_CHILD_SLEEP=8 "$SYB" campaign "term" -- cargo build >/dev/null 2>&1 & W=$!
-sleep 2
-kill -TERM "$W" 2>/dev/null || true
-wait "$W" 2>/dev/null; rc=$?
-check_rc "SIGTERM exit status" "$rc" 130
-[ -d "$SY_BUILD_TARGET/debug" ] && r=present || r=absent
-check_eq "subtree terminated then cleaned" "$r" absent
-pkill -f 'sleep 8' 2>/dev/null || true
-
-MOCK_SLEEP=20 MOCK_HOLD_FILE=1 MOCK_CHILD_SLEEP=15 "$SYB" campaign "hold" -- cargo build >/dev/null 2>&1 & W=$!
-sleep 2
-kill -TERM "$W" 2>/dev/null || true
-wait "$W" 2>/dev/null || true
-[ -d "$SY_BUILD_TARGET/debug" ] && r=present || r=absent
-check_eq "open file in target blocks cleanup (fail closed)" "$r" present
-pkill -KILL -f 'gc-open' 2>/dev/null || true
-pkill -KILL -f 'sleep 15' 2>/dev/null || true
-sleep 1
-"$SYB" clean >/dev/null 2>&1
-[ -d "$SY_BUILD_TARGET/debug" ] && r=present || r=absent
-check_eq "clean reclaims once idle" "$r" absent
-
-echo "== build wrapper: SIGKILL recovery =="
-MOCK_SLEEP=30 "$SYB" campaign "kill" -- cargo build >/dev/null 2>&1 & W=$!
-sleep 2; kill -KILL "$W" 2>/dev/null || true
-pkill -KILL -f 'sleep 30' 2>/dev/null || true; sleep 1
+# Heavy local campaigns were RETIRED: `cmd_campaign` calls centralized_refusal,
+# which exits 64 unconditionally before reconcile_orphan, acquire_lock, preflight
+# or any exec of the build command. The lifecycle, lock, budget and signal cases
+# that used to live here therefore asserted behaviour that is no longer reachable
+# and could only ever "pass" against a wrapper that no longer exists. Asserting
+# the retirement is the truthful test; the safety properties that mattered are
+# preserved below by proving nothing is built and no fallback is offered.
+echo "== build wrapper: local campaigns are retired (exit 64, build nothing) =="
+LEGACY_TAIL="$WORK/legacy-build-attempt.log"
+: > "$LEGACY_TAIL"
+"$SYB" campaign "normal" -- cargo build >"$LEGACY_TAIL" 2>&1
+check_rc "a campaign with a valid command is refused" "$?" 64
+"$SYB" campaign "no-cmd" >"$LEGACY_TAIL" 2>&1
+check_rc "a campaign with no command is refused" "$?" 64
+# The refusal must name the retirement and must not hand back a route to the
+# retired disk or a silent root-local fallback: those are the two ways a
+# "helpful" message would reintroduce the failure this wrapper exists to stop.
+out=$(cat "$LEGACY_TAIL")
+case "$out" in *"heavy local builds are retired"*) ok "the refusal states the retirement" ;;
+                *) bad "the refusal states the retirement" "unstated" "retired";; esac
+case "$out" in *"/mnt/turnstone-build-ssd"*) bad "the refusal does not recommend the retired disk" "recommended" "absent" ;;
+                *) ok "the refusal does not recommend the retired disk";; esac
+case "$out" in *"no old-SSD fallback"*) ok "the refusal names the no-fallback rule" ;;
+                *) bad "the refusal names the no-fallback rule" "unstated" "stated";; esac
+# Refusal happens before any side effect: no target tree, no lock, no state file.
+[ -d "$SY_BUILD_TARGET" ] && r=present || r=absent
+check_eq "a refused campaign creates no target tree" "$r" absent
 [ -f "$SY_BUILD_STATE" ] && r=present || r=absent
-check_eq "SIGKILL leaves recoverable state" "$r" present
-"$SYB" campaign "post" -- cargo build >/dev/null 2>&1 || true
-out=$("$SYB" campaign "post" -- cargo build 2>&1 || true)
-case "$out" in *ORPHANED*|*"campaign finished"*) ok "orphan reconciled on next run" ;;
-                *) bad "orphan reconciled on next run" "no marker" "ORPHANED or finish";; esac
+check_eq "a refused campaign leaves no campaign state" "$r" absent
+( exec 8>"$SY_BUILD_LOCK"; flock -n 8 ) 2>/dev/null && lk=free || lk=held
+check_eq "a refused campaign never takes the lock" "$lk" free
 
-echo "== build wrapper: an unusable build filesystem refuses the campaign =="
-# Negative control for the fail-closed gate: this is the same check that used
-# to make the suite host-dependent, now exercised deliberately.
+echo "== build wrapper: the centralized controller is resolved, not assumed =="
+# The wrapper must offer a real controller when one is configured and must fail
+# closed by name when the resolved checkout cannot satisfy the contract. Both
+# halves matter: offering an unfit controller is worse than refusing, because it
+# sends the operator to a route that cannot work.
+out=$(TURNSTONE_DIRECT_BUILD_CONTROLLER=/nonexistent/controller.py "$SYB" campaign "x" -- cargo build 2>&1)
+case "$out" in *"heavy local builds are retired"*) ok "an unresolvable controller still refuses" ;;
+                *) bad "an unresolvable controller still refuses" "no refusal" "retired";; esac
+# And the retirement is not conditional on the build-env guard being usable: a
+# retired campaign must not fail later for an unrelated reason.
 TURNSTONE_BUILD_ENV="$WORK/absent-build-env.sh" "$SYB" campaign "no-env" -- cargo build \
-  >/dev/null 2>&1; check_rc "missing build-env guard refuses (exit 4)" "$?" 4
-cat > "$WORK/bin/build-env-bad.sh" <<'MOCK'
-#!/usr/bin/env bash
-exit 1
-MOCK
-chmod 0755 "$WORK/bin/build-env-bad.sh"
-TURNSTONE_BUILD_ENV="$WORK/bin/build-env-bad.sh" "$SYB" campaign "bad-env" -- cargo build \
-  >/dev/null 2>&1; check_rc "failing build-env check refuses (exit 4)" "$?" 4
-[ -d "$SY_BUILD_TARGET/debug" ] && r=present || r=absent
-check_eq "a refused campaign builds nothing" "$r" absent
+  >/dev/null 2>&1; check_rc "a missing build-env guard does not change the refusal" "$?" 64
 
 echo "== retention policy: protection rules =="
 POLICY="$TOOLS/storage-policy.sh"
@@ -426,7 +399,12 @@ STORAGE_TARGETS="$TREE" STORAGE_PYTEST_GLOBS="$WORK/none" \
 
 echo "== storage-monitor: reports SSD per-worktree target on the build disk ==="
 SSD=/mnt/turnstone-build-ssd/targets
-if [ -d "$SSD" ]; then
+# Discovery is mount-guarded, so the case is selected by the predicate itself and
+# not by the existence of a directory. The retired device's mountpoint outlives
+# the device (R8 detachment keeps it as an empty 0000 dir), so `[ -d ]` is true
+# when the disk is absent and would assert against a target that must not be
+# discovered.
+if ( . "$POLICY"; storage_ssd_mounted ); then
   json=$(STORAGE_LOG="$WORK/ev.log" "$MON" --json 2>/dev/null)
   printf '%s' "$json" | grep -q "$SSD" && ok "SSD worktree target appears in monitor build_roots" || bad "SSD worktree target appears in monitor build_roots" "present" "absent"
 else
@@ -543,12 +521,26 @@ case "$listed" in *"$FAKESSD"*)
   bad "unmounted SSD contents are not listed as targets" "listed" "absent" ;;
   *) ok "unmounted SSD contents are not listed as targets" ;;
 esac
-if [ -d /mnt/turnstone-build-ssd ]; then
-  ( . "$POLICY"; storage_ssd_mounted ) \
-    && ok "a genuinely mounted build SSD is recognised" \
-    || bad "a genuinely mounted build SSD is recognised" "not mounted" "mounted"
+# Gate on the KERNEL's mount table, not on `[ -d ]`.
+#
+# The retired build device was detached under R8 and its mountpoint is kept as
+# an empty 0000 directory on the root filesystem. `[ -d ]` is therefore true
+# while the device is ABSENT, which made this case demand a mount that must not
+# exist: expected retirement read as a failure. The predicate under test is
+# exactly "is that path a mount", so the two states have to be separated by the
+# kernel's own answer and the correct case for each is different.
+if ( . "$POLICY"; storage_ssd_mounted ); then
+  ok "a genuinely mounted build SSD is recognised"
 else
-  ok "no build SSD present — mount predicate not exercised"
+  if awk '{ p = $5; if (p == "/mnt/turnstone-build-ssd") f = 1 } END { exit(f ? 0 : 1) }' \
+         /proc/self/mountinfo 2>/dev/null; then
+    bad "a genuinely mounted build SSD is recognised" "not mounted" "mounted"
+  else
+    # Expected retired-device absence is a correct negative, not a failure.
+    [ -d /mnt/turnstone-build-ssd ] \
+      && ok "retired build device absent: mountpoint directory exists but is not a mount" \
+      || ok "no build SSD present — mount predicate not exercised"
+  fi
 fi
 
 echo "== path safety: safe, unsafe and unvalidated are distinct =="

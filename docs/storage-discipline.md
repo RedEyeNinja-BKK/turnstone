@@ -7,16 +7,27 @@ taking the root filesystem to 85% and blocking work.
 
 ## 1. The rule
 
-Every build goes through the wrapper in this repository:
+Every build goes through the existing guarded direct-build controller. Legacy
+local campaigns are retired and fail closed. The controller lives in the
+`agent-stack-private-development` checkout on this host — resolve it, do not
+assume a fixed absolute path:
 
 ```bash
-sy-build campaign "<reason>" -- cargo build --release
-sy-build campaign "<reason>" -- cargo test --workspace
+CTRL="${TURNSTONE_DIRECT_BUILD_CONTROLLER:-$(
+    find /var/lib/turnstone/github -maxdepth 4 \
+         -name direct_build_controller.py -path '*/ci/tools/*' 2>/dev/null | head -1)}"
+"$CTRL" --repo <owner/repo> --recipe ci/submissions/<name>/run.sh ...
 ```
 
-Build output goes to the dedicated build filesystem, one target directory per
-worktree: `/mnt/turnstone-build-ssd/targets/<worktree>-<hash>`. Nothing is built
-onto `/var/lib/turnstone/`, and nothing falls back to the root filesystem.
+`/srv/ci/...` is a Docker-VM path; it does not exist on turnstone-vm.
+
+Archives must be created with `git -c tar.umask=0022 archive` so members carry
+Git's canonical 0644/0755, and reviewed declared symlinks (currently
+`.claude/skills`) are excluded with `-- ':(exclude).claude/skills'`, keeping
+their target tree as ordinary content.
+
+`sy-build status` remains for historical visibility. Nothing is built onto
+`/var/lib/turnstone/`, and nothing falls back to the old SSD or root filesystem.
 
 | Item | Path |
 |---|---|
@@ -29,29 +40,45 @@ onto `/var/lib/turnstone/`, and nothing falls back to the root filesystem.
 | daily summary (read-only) | `tools/storage/storage-daily.sh` |
 | alerting (transition-based) | `tools/storage/storage-alert.sh` |
 | 15-minute sampler (read-only) | `tools/storage/storage-sample.sh` |
-| tests | `tools/storage/tests/run-storage-tests.sh`, `tools/storage/tests/run-detection-tests.sh` |
+| tests | `tools/storage/tests/run-storage-tests.sh`, `tools/storage/tests/run-detection-tests.sh`, `tools/storage/tests/run-centralized-seam-tests.sh` |
 
 Not `cargo build`. Not `CARGO_TARGET_DIR=/var/tmp/something cargo build`.
 
-## 2. Why a wrapper and not a convention
+## 2. Why local campaigns were retired
 
 The previous five directories were not created maliciously; each was a
 reasonable local decision by a session that did not know a convention existed.
-`sy-build` makes the correct thing the path of least resistance:
+The local campaign wrapper was the first answer, and it is now **retired**:
+`sy-build campaign` calls `centralized_refusal` and exits 64 before it
+reconciles an orphan, takes the lock, runs a preflight or execs the build. Heavy
+compilation does not run on this host at all.
 
-| Guarantee | How |
+This table previously described the retired wrapper's guarantees as if they were
+current. They are not, and the difference matters to anyone reading a test or a
+runbook:
+
+| Guarantee | How it holds now |
 |---|---|
-| Builds off the root filesystem | the target lives under `/mnt/turnstone-build-ssd`, and the wrapper refuses to build if that filesystem is not the intended disk |
-| One target dir per worktree | derived in the wrapper from the resolved CWD (`<worktree>-<hash>`), so two worktrees cannot overwrite each other's artefacts; `SY_BUILD_TARGET` is the wrapper's own override and exists for the tests |
-| No incremental bloat | `CARGO_INCREMENTAL=0` (incremental state measured 2.1–5.7 GiB per tree) |
-| One campaign at a time | `flock` on `/var/lib/turnstone/.build.lock`, held for the whole cargo lifetime **and inherited by its children** |
-| Enough headroom | refuses below 35 GiB free, and refuses if the build would leave under 5 GiB spare |
-| No orphaned output | dev profile removed on exit, on failure, and on SIGTERM/SIGINT/SIGHUP |
-| Survives SIGKILL | a campaign state file records the PID; the next invocation reports an orphan (it does not auto-delete) |
+| No heavy local build | `sy-build campaign` exits 64 unconditionally; `build-env.sh` refuses `--`, `--env` and `-- CMD` with exit 64 |
+| No fallback route | the refusal names the supported centralized path and states, in its own words, "no old-SSD fallback, no silent root fallback and no unguarded local execution" |
+| Builds run somewhere accountable | the guarded direct-build controller, as an owner-authorized run; the wrapper resolves the controller instead of assuming a fixed path, and refuses by name when the resolved checkout lacks the archive-correspondence contract marker |
+| No build output on the root filesystem | nothing is compiled here, so nothing accumulates; the verified artifact is retained and the compile tree is not |
+| No incremental bloat | moot locally; `CARGO_INCREMENTAL=0` is still set controller-side so a retried build cannot reintroduce it |
+| No orphaned local output | there is no local campaign to orphan; a `target/` tree under `/var/tmp` is an unexpected build root and the monitor exits 10 on it |
+
+The retired build device was detached under R8, and the absence of
+`UUID=a1c03198-578e-4e75-b0f3-b90f85f063b5` is **expected**. The fstab record is
+kept deliberately so the mountpoint stays owned and inert; it is not evidence of
+a fault. `/mnt/turnstone-build-ssd` remains an empty `0000` root-owned
+mountpoint directory. It must not be recreated, reattached, remounted, given
+different permissions, or used as a fallback. `storage_ssd_mounted` still
+answers the only question worth asking about it — is that path a mount — and
+correctly answers no.
 
 ## 3. What is never removed
 
-The wrapper only ever removes `<target>/debug`. It never touches:
+The old wrapper removed only `<target>/debug`. Deletion policy in general never
+touches:
 
 - source trees, `.git`, worktrees, branches, stashes
 - `target/release`, or any release executable
@@ -98,17 +125,17 @@ lost mount is reported rather than counted.
   directory. The duplicate evidence copies each carried a 4 MB WAL.
 - `/var/tmp` is scratch. Nothing durable may live there.
 
-## 6. Known limitation: this is a convention, not a boundary
+## 6. Known limitation: detection, not prevention
 
-`sy-build` **cannot stop** a session that runs `cargo build` directly. That has
-been tested, not assumed:
+A session **can** still run `cargo build` directly. That has been tested, not
+assumed:
 
 ```bash
-CARGO_TARGET_DIR=/var/tmp/whatever cargo build    # bypasses lock, budget, cleanup
+CARGO_TARGET_DIR=/var/tmp/whatever cargo build    # no admission, no accounting
 ```
 
-It is *detected* (the monitor reports an unexpected build root and exits 10) but
-not *prevented*. Enforcement would require one of:
+It is *detected* — the monitor reports an unexpected build root and exits 10 —
+but not *prevented*. Enforcement would require one of:
 
 1. `sy-build` on the default `PATH` for every account that builds, **and** a
    policy that direct `cargo` is a defect (weak — PATH is advisory).
@@ -120,16 +147,24 @@ not *prevented*. Enforcement would require one of:
 4. Discretionary access control (AppArmor/SELinux profile) restricting write
    paths for the build account (strongest; needs root and a policy).
 
-Until one of those is in place, treat "one build area" as a **team convention
-with monitoring**, and say so plainly rather than claiming enforcement.
+Until one of those is in place, treat "no local build" as a **team convention
+with monitoring**, and say so plainly rather than claiming enforcement. The
+retired `campaign` command strengthens the convention — it fails closed instead
+of building — but it cannot stop a caller that bypasses it entirely.
 
 ## 7. Detection and alerting
 
 `storage-detect.sh` covers what a disk-usage check cannot see: a `cargo`
-process that is not running under `sy-build`, a `CARGO_TARGET_DIR` that is not
-the canonical one, an in-tree `target/` directory, abandoned build output,
-concurrent campaigns, and growth since the previous sample. It reads
-`/proc/PID/environ` only for own-uid processes.
+process running on this host at all, a `CARGO_TARGET_DIR` that is not the
+canonical one, an in-tree `target/` directory, abandoned build output, and
+growth since the previous sample. It reads `/proc/PID/environ` only for own-uid
+processes.
+
+Because local builds are retired, "a `cargo` process on this host" is now the
+finding itself rather than a matter of which parent started it. The detection
+rule is unchanged in form — a compiler observed outside the sanctioned path is
+reported — but the sanctioned path is off-host, so any local compile is the
+exception worth reporting.
 
 `storage-daily.sh` produces the daily summary and runs the detection sweep as
 part of its own execution, so one scheduled job covers both.

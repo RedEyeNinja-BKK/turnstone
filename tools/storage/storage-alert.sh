@@ -31,7 +31,12 @@ TEST_MODE=0
 [ "${1:-}" = "--test" ] && TEST_MODE=1
 
 now=$(date -u +%s)
-if ! anchor=$(storage_anchor); then
+# Testability hook, mirroring storage-sample.sh's STORAGE_SAMPLE_ANCHOR_OVERRIDE:
+# lets the suite point the severity calculation at a controlled path so the
+# transition logic can be exercised without depending on how full this host
+# happens to be. Production never sets it and always measures storage_anchor().
+anchor=${STORAGE_ALERT_ANCHOR_OVERRIDE:-}
+if [ -z "$anchor" ] && ! anchor=$(storage_anchor); then
   storage_emit error alert_failed reason=no_targets
   echo "cannot measure: no storage target exists; no alert emitted" >&2
   exit 20

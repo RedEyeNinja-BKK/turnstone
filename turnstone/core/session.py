@@ -18456,6 +18456,43 @@ class ChatSession:
             "error": error,
         }
 
+    @staticmethod
+    def _memory_name_diagnosis(args: dict[str, Any]) -> str:
+        """Explain a missing memory ``name`` in terms of what was received.
+
+        Models lose the ``name`` argument in two proven ways (measured
+        2026-12-08 and 2026-12-13 from persisted raw tool-call
+        arguments): dropping the key entirely while keeping ``query`` /
+        ``limit`` from a different action's shape, or fusing the key with
+        its value's leading characters (``"name5": ...``) at the tail of
+        the object.  A bare "name is required" error gives the model
+        nothing to correct, so retries repeat the same miss.  This never
+        accepts a fused key — the save still fails closed — it only names
+        the received keys and the best near-miss candidate so one retry
+        can fix itself.
+        """
+        received = sorted(k for k in args if k != "action")
+        if not received:
+            return " no arguments were received besides 'action'"
+        diag = f" received keys: {', '.join(received)}"
+        fused = sorted(
+            (k, args[k]) for k in received
+            if k.startswith("name") and k != "name" and isinstance(args[k], str)
+        )
+        if fused:
+            k, v = fused[0]
+            hint = str(v).strip()
+            if hint:
+                stem = hint.split("_")[0]
+                diag += (
+                    f"; key '{k}' looks like a fused 'name' + value —"
+                    f' resend with "name": "{stem}"'
+                    " and the full intended name"
+                )
+            else:
+                diag += f"; key '{k}' looks like a fused 'name' key with no usable value"
+        return diag
+
     def _validate_scope(
         self,
         scope: str,
@@ -22054,7 +22091,10 @@ class ChatSession:
                     "header": "\u2717 memory save: missing name",
                     "preview": "",
                     "needs_approval": False,
-                    "error": "Error: 'name' is required for save",
+                    "error": (
+                        "Error: 'name' is required for save."
+                        + self._memory_name_diagnosis(args)
+                    ),
                 }
             if len(name) > 256:
                 return self._memory_prepare_error(
@@ -22139,7 +22179,10 @@ class ChatSession:
                     "header": "\u2717 memory get: missing name",
                     "preview": "",
                     "needs_approval": False,
-                    "error": "Error: 'name' is required for get",
+                    "error": (
+                        "Error: 'name' is required for get."
+                        + self._memory_name_diagnosis(args)
+                    ),
                 }
             if len(name) > 256:
                 return self._memory_prepare_error(
@@ -22189,7 +22232,10 @@ class ChatSession:
                     "header": "\u2717 memory delete: empty name",
                     "preview": "",
                     "needs_approval": False,
-                    "error": "Error: name is required for delete",
+                    "error": (
+                        "Error: name is required for delete."
+                        + self._memory_name_diagnosis(args)
+                    ),
                 }
             if len(name) > 256:
                 return self._memory_prepare_error(

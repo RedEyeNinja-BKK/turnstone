@@ -278,6 +278,150 @@ def legalize_tool_call_entry(tc: dict[str, Any]) -> dict[str, Any] | None:
     return {**tc, "function": {**fn, "arguments": replacement}}
 
 
+# The memory action shape contract.  ONE definition serves both enforcement
+# seats: the session's predispatch validator/diagnosis and any replay-side
+# inspection.  Historical tool calls are never rewritten on replay — a
+# malformed call is replayed byte-for-byte and its stored refusal result
+# pairs with it (review: PR #32 comment 7673028732, finding 1).
+MEMORY_ACTIONS = frozenset({"save", "get", "delete", "search", "list"})
+MEMORY_REQUIRED_FIELDS = {
+    "save": ("name", "content", "description"),
+    "get": ("name",),
+    "delete": ("name",),
+    "search": (),
+    "list": (),
+}
+MEMORY_ALLOWED_FIELDS = {
+    "save": frozenset({"name", "content", "description", "type", "scope"}),
+    "get": frozenset({"name", "scope"}),
+    "delete": frozenset({"name", "scope"}),
+    "search": frozenset({"query", "limit", "type", "scope"}),
+    "list": frozenset({"limit", "type", "scope"}),
+}
+_MEMORY_STRING_FIELDS = frozenset(
+    {"name", "content", "description", "query", "type", "scope"}
+)
+
+
+def memory_shape_report(payload: Any) -> dict[str, Any]:
+    """Classify *payload* against the memory action shape contract.
+
+    ONE pure, total shape contract shared by every enforcement seat (the
+    session predispatch validator, the diagnosis formatter, and replay-side
+    inspection): non-dict payloads and non-string actions are classified,
+    never raised on — a v1 frozenset membership test on an unhashable
+    action could TypeError (review finding 2).  Wrong declared types are
+    rejected deterministically.
+
+    Value-free by construction: the report carries field COUNTS and shape
+    CLASSES only — never model-controlled key text or values (review
+    finding 3).  Contract-owned field names (``missing_fields``) are the
+    only names it emits.  Never accepts a malformed call; never guesses.
+
+    Keys of the report:
+
+    * ``ok`` — True only for a contract-conforming call.
+    * ``action`` — the valid action name, or ``None``.
+    * ``reasons`` — sorted, stable shape classes: ``arguments_not_an_object``,
+      ``action_missing``, ``action_not_a_string``, ``action_unknown``,
+      ``required_fields_missing``, ``field_not_string:<name>``,
+      ``field_not_integer:limit``.
+    * ``missing_fields`` — contract-owned required names absent from the
+      call (empty when the action itself is unknown).
+    * ``unknown_field_count`` / ``fused_name_key_count`` — counts.
+    * ``multiple_fused_name_keys`` — ``fused_name_key_count > 1``.
+    * ``non_ascii_key_names`` / ``oversized_key_names`` — key-shape classes
+      only (boolean), never the keys themselves.
+    """
+    if not isinstance(payload, dict):
+        return {
+            "ok": False,
+            "action": None,
+            "reasons": ["arguments_not_an_object"],
+            "missing_fields": [],
+            "unknown_field_count": 0,
+            "fused_name_key_count": 0,
+            "multiple_fused_name_keys": False,
+            "non_ascii_key_names": False,
+            "oversized_key_names": False,
+        }
+    action = payload.get("action")
+    reasons: list[str] = []
+    if action is None:
+        reasons.append("action_missing")
+    elif not isinstance(action, str):
+        reasons.append("action_not_a_string")
+    elif action not in MEMORY_ACTIONS:
+        reasons.append("action_unknown")
+    valid_action = isinstance(action, str) and action in MEMORY_ACTIONS
+    required = MEMORY_REQUIRED_FIELDS.get(action, ()) if valid_action else ()
+    allowed = MEMORY_ALLOWED_FIELDS.get(action, frozenset()) if valid_action else frozenset()
+
+    missing = [k for k in required if k not in payload]
+    if missing:
+        reasons.append("required_fields_missing")
+
+    unknown_count = 0
+    fused_count = 0
+    non_ascii = False
+    oversized = False
+    for key in payload:
+        if key == "action":
+            continue
+        if not isinstance(key, str):  # defensive; JSON objects have str keys
+            unknown_count += 1
+            continue
+        if key not in allowed:
+            unknown_count += 1
+        if (
+            key.startswith("name")
+            and key != "name"
+            and isinstance(payload.get(key), str)
+        ):
+            fused_count += 1
+        if not key.isascii():
+            non_ascii = True
+        if len(key) > 64:
+            oversized = True
+
+    if unknown_count:
+        reasons.append("unknown_fields_present")
+    if fused_count == 1:
+        reasons.append("fused_name_key")
+    elif fused_count > 1:
+        reasons.append("multiple_fused_name_keys")
+
+    for field in _MEMORY_STRING_FIELDS & allowed:
+        if field in payload:
+            value = payload[field]
+            if value is None:
+                # An explicit JSON null matches the session's historical
+                # ``or ""`` semantics: the per-action value gate refuses an
+                # empty required field with its readable contract-owned
+                # message.  The shape gate does not fail on it, and it is
+                # not a wrong-type case (not a model-controlled value).
+                continue
+            if not isinstance(value, str):
+                reasons.append(f"field_not_string:{field}")
+    if "limit" in payload:
+        limit = payload["limit"]
+        if isinstance(limit, bool) or not isinstance(limit, int):
+            # bool is an int subclass but is never a valid limit.
+            reasons.append("field_not_integer:limit")
+
+    return {
+        "ok": not reasons,
+        "action": action if valid_action else None,
+        "reasons": sorted(reasons),
+        "missing_fields": missing,
+        "unknown_field_count": unknown_count,
+        "fused_name_key_count": fused_count,
+        "multiple_fused_name_keys": fused_count > 1,
+        "non_ascii_key_names": non_ascii,
+        "oversized_key_names": oversized,
+    }
+
+
 def sanitize_tool_call_arguments(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Return *messages* with every assistant tool call's ``arguments`` made
     wire-valid — the legalize pass (see the module docstring).
@@ -301,11 +445,10 @@ def sanitize_tool_call_arguments(messages: list[dict[str, Any]]) -> list[dict[st
         repaired: list[dict[str, Any]] | None = None
         for ci, tc in enumerate(msg["tool_calls"]):
             fixed = legalize_tool_call_entry(tc)
-            if fixed is None:
-                continue
-            if repaired is None:
-                repaired = list(msg["tool_calls"])
-            repaired[ci] = fixed
+            if fixed is not None:
+                if repaired is None:
+                    repaired = list(msg["tool_calls"])
+                repaired[ci] = fixed
         if repaired is not None:
             if out is None:
                 out = list(messages)

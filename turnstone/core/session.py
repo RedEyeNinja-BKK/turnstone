@@ -22136,54 +22136,183 @@ class ChatSession:
         except Exception:
             log.debug("wait_event.enqueue_failed type=%s", event_type, exc_info=True)
 
+    # Action-specific memory tool contract.  ``memory.json`` can only
+    # require ``action`` globally (a global ``required: [name]`` would
+    # break search/list, and providers do not reliably support
+    # conditional JSON Schema in function tools), so the per-action
+    # requirements are machine-enforced here at the predispatch boundary
+    # instead: exactly these keys must be present for each action.
+    _MEMORY_ACTION_REQUIRED: ClassVar[dict[str, tuple[str, ...]]] = {
+        "save": ("name", "content", "description"),
+        "get": ("name",),
+        "delete": ("name",),
+        "search": (),
+        "list": (),
+    }
+    # Keys each action may carry.  Unknown keys are refused (with the
+    # exact expected key set) rather than ignored - a stray ``query`` on
+    # save is how the 2026-12-08 malformed calls announced themselves.
+    _MEMORY_ACTION_ALLOWED: ClassVar[dict[str, frozenset[str]]] = {
+        "save": frozenset({"name", "content", "description", "type", "scope"}),
+        "get": frozenset({"name", "scope"}),
+        "delete": frozenset({"name", "scope"}),
+        "search": frozenset({"query", "limit", "type", "scope"}),
+        "list": frozenset({"limit", "type", "scope"}),
+    }
+    # Structured, bounded corrective feedback for a malformed memory
+    # call.  No guessed or truncated identifier suggestions and no raw
+    # key/value echo (the review rejected both): the model gets the
+    # exact required field names for its action, the received key names
+    # only, and - when exactly one clearly-fused ``name*`` key exists -
+    # the unambiguous statement that it must resend with the plain
+    # ``name`` key carrying its intended identifier.  Multiple or
+    # ambiguous near-misses are reported without any hint.
+    _MEMORY_MAX_DIAGNOSIS_KEYS: ClassVar[int] = 8
+
+    @classmethod
+    def _memory_call_diagnosis(cls, action: str, args: dict[str, Any]) -> dict[str, Any]:
+        """Structured bounded corrective payload for a malformed memory call.
+
+        Returned as the ``diagnosis`` member of the refusal so a capable
+        consumer can read the contract mechanically.  Never accepts the
+        call; never guesses an identifier; never names a delete target.
+        """
+        required = cls._MEMORY_ACTION_REQUIRED.get(action, ())
+        allowed = cls._MEMORY_ACTION_ALLOWED.get(action, frozenset())
+        received = sorted(k for k in args if k != "action")
+        missing = [k for k in required if k not in args]
+        unknown = [k for k in received if k not in allowed]
+        fused = [
+            k for k in received
+            if k.startswith("name") and k != "name" and isinstance(args.get(k), str)
+        ]
+        diagnosis: dict[str, Any] = {
+            "action": action,
+            "required_fields": list(required),
+            "allowed_fields": sorted(allowed),
+            "received_fields": received[: cls._MEMORY_MAX_DIAGNOSIS_KEYS],
+            "missing_fields": missing,
+            "unknown_fields": unknown[: cls._MEMORY_MAX_DIAGNOSIS_KEYS],
+            "fused_name_key": (fused[0] if len(fused) == 1 else None),
+            "multiple_fused_name_keys": len(fused) > 1,
+        }
+        if len(fused) == 1:
+            diagnosis["correction"] = (
+                f"resend the same {action} call using the plain 'name' field "
+                "with your intended identifier as its value; do not fuse the "
+                "field name with the value"
+            )
+        else:
+            diagnosis["correction"] = (
+                f"resend the same {action} call with exactly these fields "
+                f"filled: {', '.join(required) if required else '(none)'}"
+            )
+        return diagnosis
+
+    @classmethod
+    def _memory_prepare_refusal(
+        cls,
+        call_id: str,
+        action: str,
+        args: dict[str, Any],
+        reason: str,
+    ) -> dict[str, Any]:
+        """Fail-closed refusal carrying the structured bounded diagnosis."""
+        diagnosis = cls._memory_call_diagnosis(action, args)
+        parts = [f"Error: {reason}"]
+        if diagnosis["missing_fields"]:
+            parts.append(
+                "required field(s) missing: " + ", ".join(diagnosis["missing_fields"])
+            )
+        if diagnosis["unknown_fields"]:
+            parts.append(
+                "unexpected field(s): " + ", ".join(diagnosis["unknown_fields"])
+            )
+        if diagnosis["fused_name_key"]:
+            parts.append(
+                f"field '{diagnosis['fused_name_key']}' looks like a fused "
+                "'name'+value; use the plain 'name' field"
+            )
+        elif diagnosis["multiple_fused_name_keys"]:
+            parts.append("multiple fused 'name'-like fields present")
+        parts.append(f"correction: {diagnosis['correction']}")
+        return {
+            "call_id": call_id,
+            "func_name": "memory",
+            "header": f"\u2717 memory {action}: invalid arguments",
+            "preview": "",
+            "needs_approval": False,
+            "error": " | ".join(parts),
+            "diagnosis": diagnosis,
+        }
+
     def _prepare_memory(self, call_id: str, args: dict[str, Any]) -> dict[str, Any]:
         """Prepare a memory tool action (save/get/search/delete/list)."""
-        action = (args.get("action") or "").strip().lower()
+        raw_action = str(args.get("action") or "").strip().lower()
         access = self._memory_access(self._tool_prepare_principal_id() or None)
 
-        if action == "save":
-            name = (args.get("name") or args.get("key") or "").strip()
-            content = (args.get("content") or args.get("value") or "").strip()
+        if raw_action not in self._MEMORY_ACTION_ALLOWED:
+            return self._memory_prepare_refusal(
+                call_id,
+                raw_action or "(none)",
+                args,
+                f"unknown memory action '{raw_action}'",
+            )
+        # Deterministic action-shape validation BEFORE any side effect:
+        # required fields present, no unknown keys, no fused name keys.
+        # A malformed call never reaches dispatch and never mutates.
+        required = self._MEMORY_ACTION_REQUIRED[raw_action]
+        received = {k for k in args if k != "action"}
+        missing = [k for k in required if k not in args]
+        unknown = sorted(received - self._MEMORY_ACTION_ALLOWED[raw_action])
+        fused = [
+            k for k in received
+            if k.startswith("name") and k != "name" and isinstance(args.get(k), str)
+        ]
+        if missing or unknown or fused:
+            reasons = []
+            if missing:
+                reasons.append(
+                    "required field(s) missing: " + ", ".join(missing)
+                )
+            if unknown:
+                reasons.append("unexpected field(s): " + ", ".join(unknown))
+            if fused:
+                reasons.append(
+                    "fused 'name'-like field(s): " + ", ".join(sorted(fused))
+                )
+            return self._memory_prepare_refusal(
+                call_id, raw_action, args, "; ".join(reasons)
+            )
+
+        if raw_action == "save":
+            name = (args.get("name") or "").strip()
+            content = (args.get("content") or "").strip()
             name = normalize_key(name)
             if not name:
-                return {
-                    "call_id": call_id,
-                    "func_name": "memory",
-                    "header": "\u2717 memory save: missing name",
-                    "preview": "",
-                    "needs_approval": False,
-                    "error": "Error: 'name' is required for save",
-                }
+                return self._memory_prepare_refusal(
+                    call_id, raw_action, args, "'name' must be a non-empty identifier"
+                )
             if len(name) > 256:
                 return self._memory_prepare_error(
                     call_id,
-                    "✗ memory save: name too long",
+                    "\u2717 memory save: name too long",
                     "Error: memory name exceeds 256 characters",
                 )
             if not content:
-                return {
-                    "call_id": call_id,
-                    "func_name": "memory",
-                    "header": "\u2717 memory save: missing content",
-                    "preview": "",
-                    "needs_approval": False,
-                    "error": "Error: 'content' must be non-empty for save",
-                }
+                return self._memory_prepare_refusal(
+                    call_id, raw_action, args, "'content' must be non-empty"
+                )
             if len(content) > self._mem_cfg.max_content:
-                return {
-                    "call_id": call_id,
-                    "func_name": "memory",
-                    "header": "\u2717 memory save: content too large",
-                    "preview": "",
-                    "needs_approval": False,
-                    "error": f"Error: content exceeds {self._mem_cfg.max_content} character limit",
-                }
-            description = str(args.get("description") or "").strip()
-            if not description:
                 return self._memory_prepare_error(
                     call_id,
-                    "✗ memory save: missing description",
-                    "Error: 'description' must be non-empty for save",
+                    "\u2717 memory save: content too large",
+                    f"Error: content exceeds {self._mem_cfg.max_content} character limit",
+                )
+            description = str(args.get("description") or "").strip()
+            if not description:
+                return self._memory_prepare_refusal(
+                    call_id, raw_action, args, "'description' must be non-empty"
                 )
             mem_type = args.get("type")
             if mem_type is not None:
@@ -22191,7 +22320,7 @@ class ChatSession:
                 if mem_type not in ("user", "general", "feedback", "reference"):
                     return self._memory_prepare_error(
                         call_id,
-                        "✗ memory save: invalid type",
+                        "\u2717 memory save: invalid type",
                         f"Error: invalid memory type '{mem_type}'",
                     )
             default_scope = self._inherited_memory_scope(access)
@@ -22199,7 +22328,7 @@ class ChatSession:
             if scope not in _VALID_MEMORY_SCOPES:
                 return self._memory_prepare_error(
                     call_id,
-                    "✗ memory save: invalid scope",
+                    "\u2717 memory save: invalid scope",
                     f"Error: invalid scope '{scope}'. Valid: {', '.join(_VALID_MEMORY_SCOPES)}",
                 )
             scope_err = self._validate_scope(scope, call_id, access=access, write=True)
@@ -22228,17 +22357,12 @@ class ChatSession:
                 ),
             }
 
-        if action == "get":
-            name = normalize_key((args.get("name") or args.get("key") or "").strip())
+        if raw_action == "get":
+            name = normalize_key((args.get("name") or "").strip())
             if not name:
-                return {
-                    "call_id": call_id,
-                    "func_name": "memory",
-                    "header": "\u2717 memory get: missing name",
-                    "preview": "",
-                    "needs_approval": False,
-                    "error": "Error: 'name' is required for get",
-                }
+                return self._memory_prepare_refusal(
+                    call_id, raw_action, args, "'name' must be a non-empty identifier"
+                )
             if len(name) > 256:
                 return self._memory_prepare_error(
                     call_id,
@@ -22278,17 +22402,12 @@ class ChatSession:
                 ),
             }
 
-        if action == "delete":
-            name = normalize_key((args.get("name") or args.get("key") or "").strip())
+        if raw_action == "delete":
+            name = normalize_key((args.get("name") or "").strip())
             if not name:
-                return {
-                    "call_id": call_id,
-                    "func_name": "memory",
-                    "header": "\u2717 memory delete: empty name",
-                    "preview": "",
-                    "needs_approval": False,
-                    "error": "Error: name is required for delete",
-                }
+                return self._memory_prepare_refusal(
+                    call_id, raw_action, args, "'name' must be a non-empty identifier"
+                )
             if len(name) > 256:
                 return self._memory_prepare_error(
                     call_id,
@@ -22332,7 +22451,7 @@ class ChatSession:
                 ),
             }
 
-        if action == "search":
+        if raw_action == "search":
             query = (args.get("query") or "").strip()
             mem_type = (args.get("type") or "").strip().lower()
             if mem_type and mem_type not in ("user", "general", "feedback", "reference"):
@@ -22381,7 +22500,7 @@ class ChatSession:
                 ),
             }
 
-        if action == "list":
+        if raw_action == "list":
             mem_type = (args.get("type") or "").strip().lower()
             if mem_type and mem_type not in ("user", "general", "feedback", "reference"):
                 return self._memory_prepare_error(
@@ -22434,7 +22553,7 @@ class ChatSession:
             "header": "\u2717 memory: invalid action",
             "preview": "",
             "needs_approval": False,
-            "error": f"Error: action must be save/get/search/delete/list, got '{action}'",
+            "error": f"Error: action must be save/get/search/delete/list, got '{raw_action}'",
         }
 
     def _prepare_recall(self, call_id: str, args: dict[str, Any]) -> dict[str, Any]:

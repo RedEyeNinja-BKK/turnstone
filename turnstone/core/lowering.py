@@ -278,6 +278,79 @@ def legalize_tool_call_entry(tc: dict[str, Any]) -> dict[str, Any] | None:
     return {**tc, "function": {**fn, "arguments": replacement}}
 
 
+# Tools whose replayed history must carry a structurally valid call, not
+# merely wire-valid JSON.  A past malformed memory call (missing or fused
+# keys) replayed verbatim is a working example of exactly the failure the
+# model must avoid - measured self-reinforcement on 2026-12-08/13.  The
+# original call stays in the canonical trajectory and conversation store
+# (nothing is deleted or rewritten); only the transient wire copy shows
+# the refusal-shaped replacement so the model sees its own error, not a
+# valid-looking bad example.
+_STRUCTURE_VALIDATED_TOOLS = frozenset({"memory"})
+_MEMORY_ACTIONS = frozenset({"save", "get", "delete", "search", "list"})
+_MEMORY_REQUIRED_FIELDS = {
+    "save": ("name", "content", "description"),
+    "get": ("name",),
+    "delete": ("name",),
+    "search": (),
+    "list": (),
+}
+
+
+def _memory_call_structurally_valid(arguments: Any) -> bool:
+    """True when *arguments* satisfies the memory action contract.
+
+    Mirrors the predispatch validator in ``ChatSession._prepare_memory``;
+    both seats refusing keeps the wire example and the dispatch boundary
+    from drifting.  Parse failure is handled upstream (legalize), so a
+    parse error here is simply not structurally valid.
+    """
+    if not wire_valid_arguments(arguments):
+        return False
+    try:
+        args = json.loads(arguments)
+    except (ValueError, TypeError):
+        return False
+    if not isinstance(args, dict):
+        return False
+    action = args.get("action")
+    if action not in _MEMORY_ACTIONS:
+        return False
+    required = _MEMORY_REQUIRED_FIELDS[action]
+    return all(k in args for k in required) and not any(
+        k.startswith("name") and k != "name" and isinstance(args.get(k), str)
+        for k in args
+    )
+
+
+def _memory_replay_replacement(tc: dict[str, Any]) -> dict[str, Any] | None:
+    """A refusal-shaped replacement for a malformed replayed memory call.
+
+    Returns ``None`` when the call is structurally valid (or is not a
+    memory call) and must be replayed byte-for-byte.
+    """
+    fn = tc.get("function")
+    if not isinstance(fn, dict) or fn.get("name") not in _STRUCTURE_VALIDATED_TOOLS:
+        return None
+    if _memory_call_structurally_valid(fn.get("arguments")):
+        return None
+    raw = fn.get("arguments")
+    try:
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+    except (ValueError, TypeError):
+        parsed = {}
+    action = parsed.get("action") if isinstance(parsed, dict) else None
+    if action not in _MEMORY_ACTIONS:
+        action = "(unknown)"
+    received = sorted(k for k in parsed if k != "action") if isinstance(parsed, dict) else []
+    replacement_call = {
+        "action": action,
+        "malformed_call_replayed_as_refusal": True,
+        "received_fields": received[:8],
+    }
+    return {**tc, "function": {**fn, "arguments": json.dumps(replacement_call)}}
+
+
 def sanitize_tool_call_arguments(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Return *messages* with every assistant tool call's ``arguments`` made
     wire-valid — the legalize pass (see the module docstring).
@@ -301,11 +374,16 @@ def sanitize_tool_call_arguments(messages: list[dict[str, Any]]) -> list[dict[st
         repaired: list[dict[str, Any]] | None = None
         for ci, tc in enumerate(msg["tool_calls"]):
             fixed = legalize_tool_call_entry(tc)
-            if fixed is None:
-                continue
-            if repaired is None:
-                repaired = list(msg["tool_calls"])
-            repaired[ci] = fixed
+            if fixed is not None:
+                if repaired is None:
+                    repaired = list(msg["tool_calls"])
+                repaired[ci] = fixed
+                tc = fixed
+            replay_fixed = _memory_replay_replacement(tc)
+            if replay_fixed is not None:
+                if repaired is None:
+                    repaired = list(msg["tool_calls"])
+                repaired[ci] = replay_fixed
         if repaired is not None:
             if out is None:
                 out = list(messages)

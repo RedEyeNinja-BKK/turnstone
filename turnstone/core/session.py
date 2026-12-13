@@ -71,6 +71,9 @@ from turnstone.core.lowering import (
     UNOBSERVED_OUTCOME_CLAUSE,
     drop_empty_user_turns,
     fold_system_turns,
+    memory_shape_report,
+    MEMORY_ALLOWED_FIELDS,
+    MEMORY_REQUIRED_FIELDS,
     neutralize_message_fence_markers,
     repair_wire_messages,
     sanitize_tool_call_arguments,
@@ -22142,148 +22145,174 @@ class ChatSession:
     # conditional JSON Schema in function tools), so the per-action
     # requirements are machine-enforced here at the predispatch boundary
     # instead: exactly these keys must be present for each action.
-    _MEMORY_ACTION_REQUIRED: ClassVar[dict[str, tuple[str, ...]]] = {
-        "save": ("name", "content", "description"),
-        "get": ("name",),
-        "delete": ("name",),
-        "search": (),
-        "list": (),
-    }
-    # Keys each action may carry.  Unknown keys are refused (with the
-    # exact expected key set) rather than ignored - a stray ``query`` on
-    # save is how the 2026-12-08 malformed calls announced themselves.
-    _MEMORY_ACTION_ALLOWED: ClassVar[dict[str, frozenset[str]]] = {
-        "save": frozenset({"name", "content", "description", "type", "scope"}),
-        "get": frozenset({"name", "scope"}),
-        "delete": frozenset({"name", "scope"}),
-        "search": frozenset({"query", "limit", "type", "scope"}),
-        "list": frozenset({"limit", "type", "scope"}),
-    }
-    # Structured, bounded corrective feedback for a malformed memory
-    # call.  No guessed or truncated identifier suggestions and no raw
-    # key/value echo (the review rejected both): the model gets the
-    # exact required field names for its action, the received key names
-    # only, and - when exactly one clearly-fused ``name*`` key exists -
-    # the unambiguous statement that it must resend with the plain
-    # ``name`` key carrying its intended identifier.  Multiple or
-    # ambiguous near-misses are reported without any hint.
-    _MEMORY_MAX_DIAGNOSIS_KEYS: ClassVar[int] = 8
+    # The memory shape contract lives in ONE place (turnstone.core.lowering)
+    # and both enforcement seats consume it - the session aliases rather than
+    # re-declares, so the two seats cannot drift (review: PR #32 comment
+    # 7673028732, finding 2).
+    _MEMORY_ACTION_REQUIRED: ClassVar[dict[str, tuple[str, ...]]] = (
+        MEMORY_REQUIRED_FIELDS
+    )
+    _MEMORY_ACTION_ALLOWED: ClassVar[dict[str, frozenset[str]]] = (
+        MEMORY_ALLOWED_FIELDS
+    )
+    # Per-session malformed-memory-call budget (finding 4): the FIRST
+    # malformed call in a session gets the full structured correction; every
+    # repeat gets a bare value-free refusal with NO new correction payload.
+    # Repeated refusals alone do not cap the agent loop - this is the native
+    # bounded per-operation repair the review demanded: the model sees the
+    # same refusal classes with nothing new to mine, and storage is never
+    # touched.  Valid calls never consume the budget.
+    _memory_malformed_calls: int = 0
 
     @classmethod
-    def _memory_call_diagnosis(cls, action: str, args: dict[str, Any]) -> dict[str, Any]:
-        """Structured bounded corrective payload for a malformed memory call.
+    def _memory_call_diagnosis(cls, report: dict[str, Any]) -> dict[str, Any]:
+        """Structured, value-free corrective payload from a shape report.
 
         Returned as the ``diagnosis`` member of the refusal so a capable
         consumer can read the contract mechanically.  Never accepts the
-        call; never guesses an identifier; never names a delete target.
+        call; never guesses an identifier; never names a delete target;
+        never echoes model-controlled key text or values (finding 3) -
+        counts, contract-owned field names, and boolean key-shape classes
+        only.
         """
-        required = cls._MEMORY_ACTION_REQUIRED.get(action, ())
-        allowed = cls._MEMORY_ACTION_ALLOWED.get(action, frozenset())
-        received = sorted(k for k in args if k != "action")
-        missing = [k for k in required if k not in args]
-        unknown = [k for k in received if k not in allowed]
-        fused = [
-            k for k in received
-            if k.startswith("name") and k != "name" and isinstance(args.get(k), str)
-        ]
+        action = report.get("action")
+        required = (
+            cls._MEMORY_ACTION_REQUIRED.get(action, ()) if action is not None else ()
+        )
+        allowed = (
+            cls._MEMORY_ACTION_ALLOWED.get(action, frozenset())
+            if action is not None
+            else frozenset()
+        )
+        fused = report.get("fused_name_key_count", 0)
         diagnosis: dict[str, Any] = {
-            "action": action,
+            "reasons": list(report.get("reasons", [])),
             "required_fields": list(required),
             "allowed_fields": sorted(allowed),
-            "received_fields": received[: cls._MEMORY_MAX_DIAGNOSIS_KEYS],
-            "missing_fields": missing,
-            "unknown_fields": unknown[: cls._MEMORY_MAX_DIAGNOSIS_KEYS],
-            "fused_name_key": (fused[0] if len(fused) == 1 else None),
-            "multiple_fused_name_keys": len(fused) > 1,
+            "missing_fields": list(report.get("missing_fields", [])),
+            "unknown_field_count": report.get("unknown_field_count", 0),
+            "fused_name_key_count": fused,
+            "multiple_fused_name_keys": report.get("multiple_fused_name_keys", False),
+            "non_ascii_key_names": report.get("non_ascii_key_names", False),
+            "oversized_key_names": report.get("oversized_key_names", False),
         }
-        if len(fused) == 1:
+        if fused == 1:
             diagnosis["correction"] = (
-                f"resend the same {action} call using the plain 'name' field "
+                "resend the same memory call using the plain 'name' field "
                 "with your intended identifier as its value; do not fuse the "
                 "field name with the value"
             )
         else:
             diagnosis["correction"] = (
-                f"resend the same {action} call with exactly these fields "
+                "resend the same memory call with exactly these fields "
                 f"filled: {', '.join(required) if required else '(none)'}"
             )
         return diagnosis
+
+    # Readable, CONTRACT-OWNED value-gate messages.  Field names here are
+    # schema constants, not model-controlled text - echoing them is safe
+    # under the value-free rule (review finding 3 forbids model-controlled
+    # key text and values only).
+    _MEMORY_VALUE_TEXT: ClassVar[dict[str, str]] = {
+        "empty_name": "'name' must be a non-empty identifier",
+        "empty_content": "'content' must be non-empty",
+        "empty_description": "'description' must be non-empty",
+    }
+
+    @classmethod
+    def _memory_refusal_text(cls, report: dict[str, Any]) -> str:
+        """Value-free refusal text: counts, shape classes, contract-owned
+        field names only."""
+        reasons = list(report.get("reasons", []))
+        parts = [
+            "Error: memory call rejected by the action shape contract",
+            f"reason classes: {', '.join(reasons)}",
+        ]
+        missing = report.get("missing_fields", [])
+        if missing:
+            parts.append("required field(s) missing: " + ", ".join(missing))
+        unknown = report.get("unknown_field_count", 0)
+        if unknown:
+            parts.append(f"unexpected field count: {unknown}")
+        fused = report.get("fused_name_key_count", 0)
+        if fused == 1:
+            parts.append(
+                "one field looks like a fused 'name'+value; use the plain 'name' field"
+            )
+        elif fused > 1:
+            parts.append("multiple fused 'name'-like fields present")
+        for reason in reasons:
+            text = cls._MEMORY_VALUE_TEXT.get(reason)
+            if text:
+                parts.append(text)
+        return " | ".join(parts)
 
     @classmethod
     def _memory_prepare_refusal(
         cls,
         call_id: str,
-        action: str,
-        args: dict[str, Any],
-        reason: str,
+        report: dict[str, Any],
+        *,
+        include_correction: bool = True,
     ) -> dict[str, Any]:
-        """Fail-closed refusal carrying the structured bounded diagnosis."""
-        diagnosis = cls._memory_call_diagnosis(action, args)
-        parts = [f"Error: {reason}"]
-        if diagnosis["missing_fields"]:
-            parts.append(
-                "required field(s) missing: " + ", ".join(diagnosis["missing_fields"])
-            )
-        if diagnosis["unknown_fields"]:
-            parts.append(
-                "unexpected field(s): " + ", ".join(diagnosis["unknown_fields"])
-            )
-        if diagnosis["fused_name_key"]:
-            parts.append(
-                f"field '{diagnosis['fused_name_key']}' looks like a fused "
-                "'name'+value; use the plain 'name' field"
-            )
-        elif diagnosis["multiple_fused_name_keys"]:
-            parts.append("multiple fused 'name'-like fields present")
-        parts.append(f"correction: {diagnosis['correction']}")
-        return {
+        """Fail-closed refusal carrying the structured value-free diagnosis."""
+        refusal = {
             "call_id": call_id,
             "func_name": "memory",
-            "header": f"\u2717 memory {action}: invalid arguments",
+            "header": "\u2717 memory: invalid arguments",
             "preview": "",
             "needs_approval": False,
-            "error": " | ".join(parts),
-            "diagnosis": diagnosis,
+            "error": cls._memory_refusal_text(report),
         }
+        if include_correction:
+            diagnosis = cls._memory_call_diagnosis(report)
+            refusal["error"] += f" | correction: {diagnosis['correction']}"
+            refusal["diagnosis"] = diagnosis
+        return refusal
+
+    # Post-shape-gate value-level refusals (empty required fields) are the
+    # prebuilt reports in the module-level _MEMORY_VALUE_REPORT table below,
+    # so the refusal path stays value-free and allocation-free.
+
+    # Post-shape-gate value-level refusals (empty required fields).  Prebuilt
+    # reports so the refusal path stays value-free and allocation-free.
+    _MEMORY_VALUE_REPORT: ClassVar[dict[str, dict[str, Any]]] = {
+        reason: {
+            "ok": False,
+            "action": None,
+            "reasons": [reason],
+            "missing_fields": [],
+            "unknown_field_count": 0,
+            "fused_name_key_count": 0,
+            "multiple_fused_name_keys": False,
+            "non_ascii_key_names": False,
+            "oversized_key_names": False,
+        }
+        for reason in ("empty_name", "empty_content", "empty_description")
+    }
+
 
     def _prepare_memory(self, call_id: str, args: dict[str, Any]) -> dict[str, Any]:
         """Prepare a memory tool action (save/get/search/delete/list)."""
-        raw_action = str(args.get("action") or "").strip().lower()
         access = self._memory_access(self._tool_prepare_principal_id() or None)
 
-        if raw_action not in self._MEMORY_ACTION_ALLOWED:
+        # Deterministic action-shape validation BEFORE any side effect, from
+        # the ONE shared contract (turnstone.core.lowering) so predispatch
+        # and replay-side inspection cannot drift.  The contract is total:
+        # non-dict args and non-string (unhashable) actions are classified,
+        # never raised on.  A malformed call never reaches dispatch and
+        # never mutates storage.
+        report = memory_shape_report(args)
+        if not report["ok"]:
+            # Finding 4 - the per-session one-correction-turn budget: the
+            # first malformed call carries the full structured correction;
+            # every repeat gets a bare refusal with NO new payload.
+            self._memory_malformed_calls += 1
+            include_correction = self._memory_malformed_calls <= 1
             return self._memory_prepare_refusal(
-                call_id,
-                raw_action or "(none)",
-                args,
-                f"unknown memory action '{raw_action}'",
+                call_id, report, include_correction=include_correction
             )
-        # Deterministic action-shape validation BEFORE any side effect:
-        # required fields present, no unknown keys, no fused name keys.
-        # A malformed call never reaches dispatch and never mutates.
-        required = self._MEMORY_ACTION_REQUIRED[raw_action]
-        received = {k for k in args if k != "action"}
-        missing = [k for k in required if k not in args]
-        unknown = sorted(received - self._MEMORY_ACTION_ALLOWED[raw_action])
-        fused = [
-            k for k in received
-            if k.startswith("name") and k != "name" and isinstance(args.get(k), str)
-        ]
-        if missing or unknown or fused:
-            reasons = []
-            if missing:
-                reasons.append(
-                    "required field(s) missing: " + ", ".join(missing)
-                )
-            if unknown:
-                reasons.append("unexpected field(s): " + ", ".join(unknown))
-            if fused:
-                reasons.append(
-                    "fused 'name'-like field(s): " + ", ".join(sorted(fused))
-                )
-            return self._memory_prepare_refusal(
-                call_id, raw_action, args, "; ".join(reasons)
-            )
+        raw_action = report["action"]
 
         if raw_action == "save":
             name = (args.get("name") or "").strip()
@@ -22291,7 +22320,8 @@ class ChatSession:
             name = normalize_key(name)
             if not name:
                 return self._memory_prepare_refusal(
-                    call_id, raw_action, args, "'name' must be a non-empty identifier"
+                    call_id,
+                    self._MEMORY_VALUE_REPORT["empty_name"],
                 )
             if len(name) > 256:
                 return self._memory_prepare_error(
@@ -22301,7 +22331,8 @@ class ChatSession:
                 )
             if not content:
                 return self._memory_prepare_refusal(
-                    call_id, raw_action, args, "'content' must be non-empty"
+                    call_id,
+                    self._MEMORY_VALUE_REPORT["empty_content"],
                 )
             if len(content) > self._mem_cfg.max_content:
                 return self._memory_prepare_error(
@@ -22312,7 +22343,8 @@ class ChatSession:
             description = str(args.get("description") or "").strip()
             if not description:
                 return self._memory_prepare_refusal(
-                    call_id, raw_action, args, "'description' must be non-empty"
+                    call_id,
+                    self._MEMORY_VALUE_REPORT["empty_description"],
                 )
             mem_type = args.get("type")
             if mem_type is not None:
@@ -22361,7 +22393,8 @@ class ChatSession:
             name = normalize_key((args.get("name") or "").strip())
             if not name:
                 return self._memory_prepare_refusal(
-                    call_id, raw_action, args, "'name' must be a non-empty identifier"
+                    call_id,
+                    self._MEMORY_VALUE_REPORT["empty_name"],
                 )
             if len(name) > 256:
                 return self._memory_prepare_error(
@@ -22406,7 +22439,8 @@ class ChatSession:
             name = normalize_key((args.get("name") or "").strip())
             if not name:
                 return self._memory_prepare_refusal(
-                    call_id, raw_action, args, "'name' must be a non-empty identifier"
+                    call_id,
+                    self._MEMORY_VALUE_REPORT["empty_name"],
                 )
             if len(name) > 256:
                 return self._memory_prepare_error(

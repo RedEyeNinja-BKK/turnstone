@@ -1,15 +1,23 @@
-"""Memory tool contract: action-specific validation, structured diagnosis,
-replay hygiene, and end-to-end save/readback through the dispatch path.
+"""Memory tool contract v2: one shared value-free shape contract, byte-exact
+replay hygiene, bounded real-dispatch repair, cross-session persistence.
 
-Corrects and supersedes the diagnostic-only tests of the original
-fix/memory-name-diagnosis commit (review: PR #31 comment 7672447013):
-- Action-specific required fields are machine-enforced before dispatch
-  (memory.json can only require `action` globally without breaking
-  search/list; providers do not reliably support conditional schemas).
-- No guessed or truncated identifier suggestions; no raw value echo.
-- Structured, bounded corrective feedback.
-- Malformed historical memory calls are NOT replayed as valid examples.
-- Actual agent-tool save/readback through the real dispatcher.
+Corrects the v1 review findings (PR #32 comment 7673028732):
+- Replay never rewrites historical tool-call bytes: a malformed memory call
+  is replayed byte-for-byte with its stored refusal result paired on the
+  wire — no invented marker fields outside the closed schema.
+- ONE pure shape contract (``lowering.memory_shape_report``) serves both the
+  replay/predispatch boundary and the diagnosis formatter; it is total
+  (never raises on unhashable/non-object payloads) and rejects wrong types
+  deterministically.
+- Refusals are value-free: counts and shape classes only — no model-controlled
+  key text, values, or action tokens are ever echoed.
+- The one-correction-turn budget is enforced per session: the first malformed
+  call gets the full structured correction; every repeat gets a bare refusal
+  with no new payload.
+
+Real-dispatch tests drive ``send()`` through the armed provider fake with
+paired tool results (not sanitizer-in-isolation) and prove cross-session
+readback through the real dispatcher.
 """
 
 from __future__ import annotations
@@ -20,18 +28,21 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from tests._session_helpers import arm_session, make_session, RecordingUI
 from turnstone.core import lowering
-from turnstone.core.memory import (
-    delete_structured_memory,
-    get_structured_memory_by_name,
-    save_structured_memory_strict,
-)
+from turnstone.core.memory import get_structured_memory_by_name
+from turnstone.core.providers import StreamChunk, ToolCallDelta
 from turnstone.core.session import ChatSession
 
 
-def _session(**kwargs: Any) -> ChatSession:
-    from tests._session_helpers import make_session
+def _register_ws(ws_id: str, user_id: str) -> None:
+    """Persist the workstream row so send() durability does not discard it."""
+    from turnstone.core.memory import register_workstream
 
+    register_workstream(ws_id, user_id=user_id)
+
+
+def _session(**kwargs: Any) -> ChatSession:
     defaults: dict[str, Any] = dict(
         client=MagicMock(),
         model="test-model",
@@ -44,41 +55,140 @@ def _session(**kwargs: Any) -> ChatSession:
     return make_session(**defaults)
 
 
-def _prep(session: ChatSession, args: dict[str, Any]) -> dict[str, Any]:
-    return session._prepare_memory("c-" + json.dumps(args, sort_keys=True)[:16], args)
+def _prep(session: ChatSession, args: Any) -> dict[str, Any]:
+    return session._prepare_memory("c-" + json.dumps(args, sort_keys=True, default=str)[:16], args)
 
 
-class TestActionShapeValidation:
-    """Deterministic predispatch validation: required / unknown / fused."""
+def _blob(payload: Any) -> str:
+    """JSON rendering of a refusal payload for value-echo assertions."""
+    return json.dumps(payload, default=str)
 
-    def test_save_without_any_fields_refused_with_structured_diagnosis(self) -> None:
-        s = _session()
-        item = _prep(s, {"action": "save", "content": "x", "description": "d"})
-        assert "execute" not in item
-        assert item["diagnosis"]["missing_fields"] == ["name"]
-        assert item["diagnosis"]["action"] == "save"
-        assert item["diagnosis"]["required_fields"] == ["name", "content", "description"]
 
-    def test_save_with_fused_name_key_refused(self) -> None:
-        s = _session()
-        item = _prep(
-            s,
+class _DispatchUI(RecordingUI):
+    """RecordingUI plus the system-turn seam send() touches."""
+
+    def on_system_turn(self, content, source, meta=None):
+        self._rec("system_turn", content)
+
+
+class TestShapeContract:
+    """The one pure, total, value-free shape contract in lowering."""
+
+    def test_unhashable_action_rejected_not_raised(self) -> None:
+        # Finding 2: a non-string action reached a frozenset membership test
+        # in the v1 replay validator and raised TypeError.  The contract is
+        # total: it classifies and refuses instead.
+        report = lowering.memory_shape_report({"action": ["save"]})
+        assert report["ok"] is False
+        assert "action_not_a_string" in report["reasons"]
+
+    def test_non_object_payload_rejected(self) -> None:
+        report = lowering.memory_shape_report(["save"])
+        assert report["ok"] is False
+        assert "arguments_not_an_object" in report["reasons"]
+
+    def test_missing_action_rejected(self) -> None:
+        report = lowering.memory_shape_report({"name": "n"})
+        assert report["ok"] is False
+        assert "action_missing" in report["reasons"]
+
+    def test_unknown_action_classified_without_echo(self) -> None:
+        report = lowering.memory_shape_report({"action": "purge-all"})
+        assert report["ok"] is False
+        assert "action_unknown" in report["reasons"]
+        assert "purge-all" not in json.dumps(report)
+
+    def test_missing_required_fields_listed_by_contract_name(self) -> None:
+        report = lowering.memory_shape_report({"action": "save", "content": "x"})
+        assert report["ok"] is False
+        assert sorted(report["missing_fields"]) == ["description", "name"]
+        assert "required_fields_missing" in report["reasons"]
+
+    def test_wrong_declared_type_rejected_deterministically(self) -> None:
+        report = lowering.memory_shape_report(
+            {"action": "save", "name": 123, "content": "x", "description": "d"}
+        )
+        assert report["ok"] is False
+        assert "field_not_string:name" in report["reasons"]
+
+    def test_limit_must_be_an_int_not_bool_or_str(self) -> None:
+        for bad in ("5", True, 1.5):
+            report = lowering.memory_shape_report({"action": "search", "limit": bad})
+            assert report["ok"] is False, bad
+            assert "field_not_integer:limit" in report["reasons"], bad
+
+    def test_reasons_and_classes_never_carry_model_text(self) -> None:
+        report = lowering.memory_shape_report(
             {
                 "action": "save",
                 "content": "x",
                 "description": "d",
-                "name5": "ts_probe_5",
-            },
+                "name5": "secret-value",
+                "weird keyé": 1,
+                "k" * 200: "v",
+            }
+        )
+        blob = json.dumps(report)
+        assert "secret-value" not in blob
+        assert "weird keyé" not in blob
+        assert ("k" * 200) not in blob
+        assert report["fused_name_key_count"] == 1
+        assert report["unknown_field_count"] == 3
+        assert report["non_ascii_key_names"] is True
+        assert report["oversized_key_names"] is True
+
+    def test_valid_shapes_pass(self) -> None:
+        assert lowering.memory_shape_report(
+            {"action": "save", "name": "n", "content": "c", "description": "d"}
+        )["ok"]
+        assert lowering.memory_shape_report({"action": "list", "limit": 5})["ok"]
+        assert lowering.memory_shape_report({"action": "search", "query": "q"})["ok"]
+
+    def test_contract_is_shared_with_the_session_classvars(self) -> None:
+        # One definition: the session aliases the lowering constants rather
+        # than re-declaring them.
+        assert ChatSession._MEMORY_ACTION_REQUIRED == lowering.MEMORY_REQUIRED_FIELDS
+        assert ChatSession._MEMORY_ACTION_ALLOWED == lowering.MEMORY_ALLOWED_FIELDS
+
+
+class TestPreparedShapeRefusals:
+    """Predispatch refusals: deterministic, value-free, never crashing."""
+
+    def test_non_dict_args_refused_not_raised(self) -> None:
+        s = _session()
+        item = _prep(s, ["action"])
+        assert "execute" not in item
+        assert "Error:" in item["error"]
+
+    def test_unhashable_action_refused_not_raised(self) -> None:
+        s = _session()
+        item = _prep(s, {"action": ["save"]})
+        assert "execute" not in item
+        assert "['save']" not in item["error"]
+
+    def test_wrong_type_name_refused_without_value_echo(self) -> None:
+        s = _session()
+        item = _prep(s, {"action": "save", "name": 123, "content": "x", "description": "d"})
+        assert "execute" not in item
+        assert "123" not in item["error"]
+        assert any("field_not_string:name" == r for r in item["diagnosis"]["reasons"])
+
+    def test_save_with_fused_name_key_refused_value_free(self) -> None:
+        s = _session()
+        item = _prep(
+            s,
+            {"action": "save", "content": "x", "description": "d", "name5": "ts_probe_5"},
         )
         assert "execute" not in item
-        assert item["diagnosis"]["fused_name_key"] == "name5"
-        # The refusal must NOT echo the value or guess a truncated id.
-        assert "ts_probe_5" not in item["error"]
-        assert "ts" != item["error"]  # sanity
-        assert "correction" in item["diagnosis"]
+        blob = _blob(item)
+        # Neither the fused key name nor its value is echoed anywhere.
+        assert "name5" not in blob
+        assert "ts_probe_5" not in blob
+        assert item["diagnosis"]["fused_name_key_count"] == 1
+        assert item["diagnosis"]["multiple_fused_name_keys"] is False
         assert "plain 'name' field" in item["diagnosis"]["correction"]
 
-    def test_save_with_stray_query_key_refused(self) -> None:
+    def test_save_with_stray_query_key_refused_by_count(self) -> None:
         # The measured 2026-12-08 shape: query/limit riding on a save.
         s = _session()
         item = _prep(
@@ -93,7 +203,9 @@ class TestActionShapeValidation:
             },
         )
         assert "execute" not in item
-        assert sorted(item["diagnosis"]["unknown_fields"]) == ["limit", "query"]
+        assert item["diagnosis"]["unknown_field_count"] == 2
+        assert "query" not in _blob(item)
+        assert "limit" not in _blob(item)
 
     def test_save_without_description_refused(self) -> None:
         s = _session()
@@ -111,12 +223,12 @@ class TestActionShapeValidation:
         s = _session()
         item = _prep(s, {"action": "delete", "nameX": ""})
         assert "execute" not in item
-        assert item["diagnosis"]["fused_name_key"] == "nameX"
-        # Never infer a deletion target: the fused key's (empty) value
-        # must not appear as a usable name anywhere in the payload.
+        assert item["diagnosis"]["fused_name_key_count"] == 1
+        assert "nameX" not in _blob(item)
+        # Never infer a deletion target.
         assert item.get("name") is None
 
-    def test_multiple_fused_keys_reported_without_hint(self) -> None:
+    def test_multiple_fused_keys_counted_without_hint(self) -> None:
         s = _session()
         item = _prep(
             s,
@@ -129,13 +241,16 @@ class TestActionShapeValidation:
             },
         )
         assert "execute" not in item
+        assert item["diagnosis"]["fused_name_key_count"] == 2
         assert item["diagnosis"]["multiple_fused_name_keys"] is True
-        assert item["diagnosis"]["fused_name_key"] is None
+        assert "name1" not in _blob(item)
+        assert "name2" not in _blob(item)
 
-    def test_unknown_action_refused(self) -> None:
+    def test_unknown_action_refused_without_echo(self) -> None:
         s = _session()
         item = _prep(s, {"action": "purge"})
         assert "execute" not in item
+        assert "purge" not in _blob(item)
 
     def test_search_and_list_unaffected(self) -> None:
         s = _session()
@@ -158,72 +273,233 @@ class TestActionShapeValidation:
         assert item.get("execute") is not None
         assert item["name"] == "valid_probe_name"
 
-    def test_diagnosis_is_bounded(self) -> None:
+    def test_refusal_payload_is_bounded(self) -> None:
         s = _session()
         args: dict[str, Any] = {"action": "save", "content": "x", "description": "d"}
         for i in range(20):
             args[f"junk_{i}"] = "v"
         item = _prep(s, args)
-        assert len(item["diagnosis"]["received_fields"]) <= 8
-        assert len(item["diagnosis"]["unknown_fields"]) <= 8
+        assert item["diagnosis"]["unknown_field_count"] == 20
+        # Counts only — no junk key text anywhere in the payload.
+        assert "junk_0" not in _blob(item)
+        assert "junk_19" not in _blob(item)
+
+
+class TestOneCorrectionTurnBudget:
+    """The per-session malformed-call budget is enforced, not claimed."""
+
+    def test_first_malformed_gets_full_diagnosis(self) -> None:
+        s = _session()
+        item = _prep(s, {"action": "save", "content": "x", "description": "d", "name5": "v"})
+        assert "correction" in item["diagnosis"]
+        assert s._memory_malformed_calls == 1
+
+    def test_second_malformed_gets_bare_refusal(self) -> None:
+        s = _session()
+        first = _prep(s, {"action": "save", "content": "x", "description": "d", "name5": "v"})
+        assert "diagnosis" in first
+        second = _prep(s, {"action": "save", "name": "n", "query": "q"})
+        assert "execute" not in second
+        assert "diagnosis" not in second
+        assert "correction" not in second["error"]
+        assert s._memory_malformed_calls == 2
+
+    def test_budget_is_per_session(self) -> None:
+        s1 = _session()
+        s2 = _session()
+        _prep(s1, {"action": "save", "content": "x", "description": "d", "name5": "v"})
+        # A different session instance still gets the full correction.
+        fresh = _prep(s2, {"action": "save", "content": "x", "description": "d", "name5": "v"})
+        assert "diagnosis" in fresh
+
+    def test_valid_calls_do_not_consume_the_budget(self) -> None:
+        s = _session()
+        ok = _prep(s, {"action": "list"})
+        assert ok.get("execute") is not None
+        assert s._memory_malformed_calls == 0
+        bad = _prep(s, {"action": "save", "content": "x", "description": "d", "name5": "v"})
+        assert "diagnosis" in bad
+
+
+def _memory_call_chunks(call_id: str, arguments: str) -> list[StreamChunk]:
+    """Script one model turn that emits a single memory tool call."""
+    return [
+        StreamChunk(tool_call_deltas=[ToolCallDelta(index=0, id=call_id, name="memory")]),
+        StreamChunk(
+            tool_call_deltas=[ToolCallDelta(index=0, arguments_delta=arguments)],
+            finish_reason="tool_calls",
+        ),
+    ]
+
+
+class TestRealDispatchCorrection:
+    """Real ``send()`` loops: paired tool results, scripted repair, readback.
+
+    These drive the actual provider lowering seam — the malformed call, its
+    stored refusal result, and the correction all appear in the SECOND
+    provider request's wire messages — not a sanitizer in isolation.
+    """
+
+    def test_malformed_call_replayed_byte_for_byte_with_paired_refusal(self, tmp_db) -> None:
+        _register_ws("ws-mem-dispatch", "u-mem-dispatch")
+        s = _session(
+            ws_id="ws-mem-dispatch", user_id="u-mem-dispatch", ui=_DispatchUI()
+        )
+        malformed = '{"action": "save", "content": "x", "description": "d", "name5": "v"}'
+        valid = (
+            '{"action": "save", "name": "repair_probe", '
+            '"content": "fixed content", "description": "corrected on retry", '
+            '"scope": "workstream"}'
+        )
+        provider = arm_session(
+            s,
+            _memory_call_chunks("tc_1", malformed),
+            _memory_call_chunks("tc_2", valid),
+            [StreamChunk(content_delta="done", finish_reason="stop")],
+        )
+        s.send("save a memory")
+
+        assert provider.create_streaming.call_count == 3
+        # Second request wire: the malformed call is byte-identical to what
+        # the model emitted, paired with its stored refusal result.  No
+        # invented marker fields anywhere.
+        wire2 = provider.create_streaming.call_args_list[1].kwargs["messages"]
+        assert "malformed_call_replayed_as_refusal" not in json.dumps(wire2)
+        malformed_on_wire = [
+            tc["function"]["arguments"]
+            for m in wire2
+            if m.get("role") == "assistant" and m.get("tool_calls")
+            for tc in m["tool_calls"]
+        ]
+        assert malformed in malformed_on_wire
+        tool_msgs = [m for m in wire2 if m.get("role") == "tool"]
+        assert any(
+            m.get("tool_call_id") == "tc_1" and "Error:" in (m.get("content") or "")
+            for m in tool_msgs
+        )
+
+        # The corrected save landed through the real dispatcher.
+        row = get_structured_memory_by_name(
+            "repair_probe", scope="workstream", scope_id="ws-mem-dispatch"
+        )
+        assert row is not None
+        assert row["content"] == "fixed content"
+
+    def test_malformed_repeat_terminates_without_new_correction(self, tmp_db) -> None:
+        _register_ws("ws-mem-repeat", "u-mem-repeat")
+        s = _session(
+            ws_id="ws-mem-repeat", user_id="u-mem-repeat", ui=_DispatchUI()
+        )
+        bad1 = '{"action": "save", "content": "x", "description": "d", "name5": "v"}'
+        bad2 = '{"action": "save", "name": "repeat_probe", "query": "q"}'
+        provider = arm_session(
+            s,
+            _memory_call_chunks("tc_1", bad1),
+            _memory_call_chunks("tc_2", bad2),
+            [StreamChunk(content_delta="stopped", finish_reason="stop")],
+        )
+        s.send("save it")
+
+        assert provider.create_streaming.call_count == 3
+        assert s._memory_malformed_calls == 2
+        wire3 = provider.create_streaming.call_args_list[2].kwargs["messages"]
+        refusal_texts = [
+            m.get("content") or "" for m in wire3 if m.get("role") == "tool"
+        ]
+        # First refusal carries the structured correction; the repeat gets a
+        # bare refusal with no new correction payload.
+        assert any("correction:" in t for t in refusal_texts)
+        assert any("Error:" in t and "correction:" not in t for t in refusal_texts)
+        # The repeated malformed attempt never mutated storage.
+        assert (
+            get_structured_memory_by_name(
+                "repeat_probe", scope="workstream", scope_id="ws-mem-repeat"
+            )
+            is None
+        )
+
+    def test_cross_session_readback_through_real_dispatcher(self, tmp_db) -> None:
+        _register_ws("ws-mem-cross", "u-mem-cross")
+        s1 = _session(
+            ws_id="ws-mem-cross", user_id="u-mem-cross", ui=_DispatchUI()
+        )
+        provider1 = arm_session(
+            s1,
+            _memory_call_chunks(
+                "tc_1",
+                '{"action": "save", "name": "cross_probe", '
+                '"content": "cross-session content", "description": "d", '
+                '"scope": "workstream"}',
+            ),
+            [StreamChunk(content_delta="saved", finish_reason="stop")],
+        )
+        s1.send("save")
+        assert provider1.create_streaming.call_count == 2
+
+        s2 = _session(
+            ws_id="ws-mem-cross", user_id="u-mem-cross", ui=_DispatchUI()
+        )
+        provider2 = arm_session(
+            s2,
+            _memory_call_chunks(
+                "tc_1", '{"action": "get", "name": "cross_probe", "scope": "workstream"}'
+            ),
+            [StreamChunk(content_delta="read", finish_reason="stop")],
+        )
+        s2.send("read it back")
+
+        wire2 = provider2.create_streaming.call_args_list[1].kwargs["messages"]
+        tool_texts = [m.get("content") or "" for m in wire2 if m.get("role") == "tool"]
+        assert any("cross-session content" in t for t in tool_texts)
 
 
 class TestReplayHygiene:
-    """Malformed historical memory calls are not valid wire examples."""
+    """Historical memory calls replay byte-for-byte; nothing is rewritten.
+
+    The universal legalizer (pre-existing, all tools) still collapses
+    non-JSON arguments to ``{}`` so a strict renderer cannot reject the
+    request; the memory-specific rewriting v1 added is gone.
+    """
 
     def _sanitize(self, calls: list[dict[str, Any]]) -> list[dict[str, Any]]:
         msgs = [{"role": "assistant", "tool_calls": calls}]
         return lowering.sanitize_tool_call_arguments(msgs)[0]["tool_calls"]
 
-    def test_fused_call_replaced_on_wire(self) -> None:
+    def test_fused_call_replayed_byte_for_byte(self) -> None:
+        raw = json.dumps(
+            {"action": "save", "content": "x", "description": "d", "name5": "ts_probe_5"}
+        )
         calls = [
             {
                 "id": "c1",
                 "type": "function",
-                "function": {
-                    "name": "memory",
-                    "arguments": json.dumps(
-                        {
-                            "action": "save",
-                            "content": "x",
-                            "description": "d",
-                            "name5": "ts_probe_5",
-                        }
-                    ),
-                },
+                "function": {"name": "memory", "arguments": raw},
             }
         ]
         out = self._sanitize(calls)
-        args = json.loads(out[0]["function"]["arguments"])
-        assert args["malformed_call_replayed_as_refusal"] is True
-        assert args["action"] == "save"
-        assert "name5" in args["received_fields"]
-        # The fused key itself is gone from the wire example.
-        assert "name5" not in args
+        assert out[0]["function"]["arguments"] == raw  # byte-identical
+        assert "malformed_call_replayed_as_refusal" not in out[0]["function"]["arguments"]
 
-    def test_missing_name_call_replaced_on_wire(self) -> None:
+    def test_missing_name_call_replayed_byte_for_byte(self) -> None:
+        raw = json.dumps(
+            {
+                "action": "save",
+                "content": "x",
+                "description": "d",
+                "scope": "project",
+                "query": "q",
+                "limit": 5,
+            }
+        )
         calls = [
             {
                 "id": "c2",
                 "type": "function",
-                "function": {
-                    "name": "memory",
-                    "arguments": json.dumps(
-                        {
-                            "action": "save",
-                            "content": "x",
-                            "description": "d",
-                            "scope": "project",
-                            "query": "q",
-                            "limit": 5,
-                        }
-                    ),
-                },
+                "function": {"name": "memory", "arguments": raw},
             }
         ]
         out = self._sanitize(calls)
-        args = json.loads(out[0]["function"]["arguments"])
-        assert args["malformed_call_replayed_as_refusal"] is True
+        assert out[0]["function"]["arguments"] == raw
 
     def test_valid_memory_call_replayed_byte_for_byte(self) -> None:
         raw = json.dumps(
@@ -242,7 +518,7 @@ class TestReplayHygiene:
             }
         ]
         out = self._sanitize(calls)
-        assert out[0]["function"]["arguments"] == raw  # byte-identical
+        assert out[0]["function"]["arguments"] == raw
 
     def test_non_memory_calls_untouched(self) -> None:
         calls = [
@@ -270,11 +546,10 @@ class TestReplayHygiene:
         lowering.sanitize_tool_call_arguments(msgs)
         assert msgs[0]["tool_calls"][0]["function"]["arguments"] == raw
 
-    def test_invalid_json_memory_call_replayed_as_explicit_marker(self) -> None:
-        # Non-JSON arguments: legalize first collapses to {}, then the
-        # structure guard replaces the now-empty (still invalid) example
-        # with the explicit malformed marker - an opaque {} replay would
-        # itself model a memory call with no arguments at all.
+    def test_invalid_json_collapses_via_the_universal_legalizer(self) -> None:
+        # Pre-existing legalize behavior shared by every tool: non-JSON
+        # arguments become "{}" so a strict renderer cannot reject the
+        # request.  No memory-specific marker is added on top.
         calls = [
             {
                 "id": "c6",
@@ -283,9 +558,7 @@ class TestReplayHygiene:
             }
         ]
         out = self._sanitize(calls)
-        args = json.loads(out[0]["function"]["arguments"])
-        assert args["malformed_call_replayed_as_refusal"] is True
-        assert args["action"] == "(unknown)"
+        assert out[0]["function"]["arguments"] == "{}"
 
 
 class TestEndToEndDispatch:
@@ -366,8 +639,7 @@ class TestEndToEndDispatch:
             },
         )
         assert "execute" not in item
-        from turnstone.core.memory import get_structured_memory_by_name
-
+        assert "name5" not in _blob(item)
         assert get_structured_memory_by_name(
             "fused", scope="workstream", scope_id="ws-mem-e2e3"
         ) is None

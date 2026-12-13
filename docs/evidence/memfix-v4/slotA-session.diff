@@ -1,0 +1,123 @@
+--- /opt/turnstone-overlays/turnstone-v1.9.4-dec12-5776e0453a8cab67/turnstone/core/session.py	2026-12-05 12:33:49.000000000 +0700
++++ payload/turnstone/core/session_5776.py	2026-12-14 00:56:24.552832820 +0700
+@@ -270,6 +270,8 @@
+     UNOBSERVED_OUTCOME_CLAUSE,
+     drop_empty_user_turns,
+     fold_system_turns,
++    MEMORY_REQUIRED_FIELDS,
++    memory_shape_report,
+     neutralize_message_fence_markers,
+     repair_wire_messages,
+     sanitize_tool_call_arguments,
+@@ -25519,9 +25521,110 @@
+         except Exception:
+             log.debug("wait_event.enqueue_failed type=%s", event_type, exc_info=True)
+ 
++    # Per-session malformed-memory-call budget (one-correction-turn): the
++    # first malformed call gets the full structured correction, repeats get
++    # a bare value-free refusal.  Repeated refusals alone do not cap the
++    # agent loop; this bound is the per-operation repair limit.
++    _memory_malformed_calls: int = 0
++
++    @classmethod
++    def _memory_shape_refusal(
++        cls,
++        call_id: str,
++        report: dict[str, Any],
++        include_correction: bool,
++    ) -> dict[str, Any]:
++        """Fail-closed, value-free refusal for a malformed memory call.
++
++        Carries counts, shape classes, and contract-owned field names
++        only.  Never echoes model-controlled key text or values; never
++        guesses an identifier; never names a delete target.  With
++        ``include_correction`` false the refusal is bare - no diagnosis,
++        no new correction text (the one-correction-turn budget).
++        """
++        reasons = list(report.get("reasons", []))
++        parts = [
++            "Error: memory call rejected by the action shape contract",
++            f"reason classes: {', '.join(reasons)}",
++        ]
++        missing = list(report.get("missing_fields", []))
++        if missing:
++            parts.append("required field(s) missing: " + ", ".join(missing))
++        unknown = report.get("unknown_field_count", 0)
++        if unknown:
++            parts.append(f"unexpected field count: {unknown}")
++        fused = report.get("fused_name_key_count", 0)
++        if fused == 1:
++            parts.append(
++                "one field looks like a fused 'name'+value; use the plain 'name' field"
++            )
++        elif fused > 1:
++            parts.append("multiple fused 'name'-like fields present")
++        refusal = {
++            "call_id": call_id,
++            "func_name": "memory",
++            "header": "\u2717 memory: invalid arguments",
++            "preview": "",
++            "needs_approval": False,
++            "error": " | ".join(parts),
++        }
++        if include_correction:
++            action = report.get("action")
++            required = (
++                MEMORY_REQUIRED_FIELDS.get(action, ()) if action is not None else ()
++            )
++            if fused == 1:
++                correction = (
++                    "resend the same memory call using the plain 'name' field "
++                    "with your intended identifier as its value; do not fuse the "
++                    "field name with the value"
++                )
++            else:
++                correction = (
++                    "resend the same memory call with exactly these fields "
++                    f"filled: {', '.join(required) if required else '(none)'}"
++                )
++            parts.append(f"correction: {correction}")
++            refusal["error"] = " | ".join(parts)
++            refusal["diagnosis"] = {
++                "reasons": reasons,
++                "required_fields": list(required),
++                "missing_fields": missing,
++                "unknown_field_count": unknown,
++                "fused_name_key_count": fused,
++                "multiple_fused_name_keys": report.get(
++                    "multiple_fused_name_keys", False
++                ),
++                "non_ascii_key_names": report.get("non_ascii_key_names", False),
++                "oversized_key_names": report.get("oversized_key_names", False),
++                "correction": correction,
++            }
++        return refusal
++
+     def _prepare_memory(self, call_id: str, args: dict[str, Any]) -> dict[str, Any]:
+         """Prepare a memory tool action (save/get/search/delete/list)."""
+-        action = (args.get("action") or "").strip().lower()
++        # Deterministic action-shape gate BEFORE any side effect, from the
++        # ONE shared contract (turnstone.core.lowering.memory_shape_report):
++        # required fields per action, no unknown keys, no fused "name"-like
++        # keys, declared value types.  Total: non-dict args and non-string
++        # (unhashable) actions are classified, never raised on.  A malformed
++        # call never reaches the per-action paths and never mutates storage.
++        # Value-free: the refusal echoes counts, shape classes, and
++        # contract-owned field names only - never model-controlled key text
++        # or values (proven live: fused-key values cannot always be
++        # reconstructed, so auto-recovery is unsafe and any echo of the
++        # fused key gives the model nothing usable).  A required field
++        # arriving as JSON null falls through to the per-action value gate,
++        # matching the historical or-"" semantics.
++        # One-correction-turn budget: the FIRST malformed call in this
++        # session carries the full structured correction; every repeat gets
++        # a bare refusal with no new payload.  Valid calls never consume it.
++        report = memory_shape_report(args)
++        if not report["ok"]:
++            self._memory_malformed_calls += 1
++            include_correction = self._memory_malformed_calls <= 1
++            return self._memory_shape_refusal(call_id, report, include_correction)
++        action = report["action"]
+         access = self._memory_access(self._tool_prepare_principal_id() or None)
+ 
+         if action == "save":

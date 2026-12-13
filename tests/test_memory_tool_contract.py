@@ -137,6 +137,17 @@ class TestShapeContract:
         assert report["non_ascii_key_names"] is True
         assert report["oversized_key_names"] is True
 
+    def test_null_on_required_string_field_falls_through_to_value_gate(self) -> None:
+        # JSON null on a required string field matches the historical
+        # ``or ""`` semantics: the shape gate passes it through so the
+        # per-action value gate refuses it with the readable contract-owned
+        # empty-field message.  It is not a wrong-type case.
+        report = lowering.memory_shape_report(
+            {"action": "save", "name": "n", "content": "c", "description": None}
+        )
+        assert report["ok"] is True
+        assert report["reasons"] == []
+
     def test_valid_shapes_pass(self) -> None:
         assert lowering.memory_shape_report(
             {"action": "save", "name": "n", "content": "c", "description": "d"}

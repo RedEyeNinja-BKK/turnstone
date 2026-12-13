@@ -358,7 +358,6 @@ def memory_shape_report(payload: Any) -> dict[str, Any]:
     allowed = MEMORY_ALLOWED_FIELDS.get(action, frozenset()) if valid_action else frozenset()
 
     missing = [k for k in required if k not in payload]
-    missing_reported = len(missing)
     if missing:
         reasons.append("required_fields_missing")
 
@@ -385,8 +384,6 @@ def memory_shape_report(payload: Any) -> dict[str, Any]:
         if len(key) > 64:
             oversized = True
 
-    if len(missing) > missing_reported:
-        reasons.append("required_fields_missing")
     if unknown_count:
         reasons.append("unknown_fields_present")
     if fused_count == 1:
@@ -395,15 +392,17 @@ def memory_shape_report(payload: Any) -> dict[str, Any]:
         reasons.append("multiple_fused_name_keys")
 
     for field in _MEMORY_STRING_FIELDS & allowed:
-        if field in payload and payload[field] is not None:
-            # An explicit JSON null means "not provided", not "wrong type"
-            # - it is treated as absent (the value gate then refuses an
-            # empty required field), matching the session's historical
-            # ``or ""`` semantics.
-            if not isinstance(payload[field], str):
+        if field in payload:
+            value = payload[field]
+            if value is None:
+                # An explicit JSON null matches the session's historical
+                # ``or ""`` semantics: the per-action value gate refuses an
+                # empty required field with its readable contract-owned
+                # message.  The shape gate does not fail on it, and it is
+                # not a wrong-type case (not a model-controlled value).
+                continue
+            if not isinstance(value, str):
                 reasons.append(f"field_not_string:{field}")
-        elif field in required and field not in missing:
-            missing.append(field)
     if "limit" in payload:
         limit = payload["limit"]
         if isinstance(limit, bool) or not isinstance(limit, int):
